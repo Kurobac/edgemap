@@ -637,15 +637,23 @@ mod tests {
             &[24, 252, 208, 7, 72, 244, 160, 15, 120, 236, 112, 23]
         );
         assert_eq!(&out[33..43], &[1, 0x15, 5, 0xd2, 0xe4, 0x3a, 0x80, 0, 0, 0]);
+    }
 
-        // Both contacts inactive must clear the touch packet's active flag.
-        raw[33] = 0x85;
-        let out = TargetCodec::Ds4Usb
-            .encode_input(&SourceCodec::Ds5Usb.decode_input(&raw).unwrap(), 0)
-            .unwrap();
-        assert_eq!(out[33], 0);
-        assert_eq!(out[35], 0x80);
-        assert_eq!(out[39], 0x80);
+    #[test]
+    fn ds4_touch_record_includes_the_final_finger_lift() {
+        let mut raw = ds5_usb_raw();
+        for (seq, ds5_contacts, ds4_contacts) in [
+            (0, [5, 6], [5, 6]),
+            (1, [5, 0x86], [5, 0x80]),
+            (2, [0x85, 0x86], [0x80, 0x80]),
+        ] {
+            raw[33] = ds5_contacts[0];
+            raw[37] = ds5_contacts[1];
+            let frame = SourceCodec::Ds5Usb.decode_input(&raw).unwrap();
+            let out = TargetCodec::Ds4Usb.encode_input(&frame, seq).unwrap();
+            assert_eq!(out[33], 1, "missing touch record in frame {seq}");
+            assert_eq!([out[35], out[39]], ds4_contacts);
+        }
     }
 
     #[test]

@@ -72,10 +72,8 @@ fn apply_state(raw: &mut [u8; ds5_usb::INPUT_REPORT_SIZE], state: &GamepadState,
     raw[10..12].copy_from_slice(&(seq as u16).to_le_bytes());
     raw[12] = 0x06;
 
-    let mut active = false;
     let mut write_point = |base: usize, point: [u8; 4]| {
         if point[0] & 0x80 == 0 {
-            active = true;
             let y = ((point[3] as u16) << 4) | ((point[2] as u16 >> 4) & 0x0f);
             let scaled_y = ((y as u32) * 942 / 1080) as u16;
             raw[base] = point[0];
@@ -88,7 +86,7 @@ fn apply_state(raw: &mut [u8; ds5_usb::INPUT_REPORT_SIZE], state: &GamepadState,
     };
     write_point(35, p0);
     write_point(39, p1);
-    raw[33] = if active { 1 } else { 0 };
+    raw[33] = 1; // One touch record, including when both contacts report a lift.
     raw[34] = seq & 0x3f;
     for offset in [44, 47, 53, 56] {
         raw[offset] = 0x80;

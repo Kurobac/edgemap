@@ -1,4 +1,4 @@
-# edgemap — Project Status (2026-11-13)
+# edgemap — Project Status (2026-12-02)
 
 ## Overview
 
@@ -52,7 +52,27 @@ daemon. It follows the controller session in all three output modes. Experimenta
 | v1.3.0 | `f17697e` | **Architecture and GUI overhaul**: content-based config switching, responsibility-focused Rust modules, capability-driven Python package, and unified release tooling; 171 Rust + 30 GUI tests |
 | v1.3.1 | `1104b24` | **Correctness and release hardening**: split touch handling, strict config/daemon state, ownership-aware deadline scheduling, corrected defaults and durable GUI saves, and verified release payloads; 240 Rust + 35 GUI tests |
 | v1.4.0 | `2325198` | **Bluetooth HD haptics**: automatic PipeWire audio bridge, output-aware audio lifecycle, configurable controller buffering, and optional experimental speaker playback |
-| v1.5.0 (prepared) | — | Per-profile audio haptics, Bluetooth haptics in DS4 mode, fewer repeated Bluetooth writes, and continuous device-node restrictions during output model changes |
+| v1.5.0 | `ed5af02` | Per-profile audio haptics, Bluetooth haptics in DS4 mode, fewer repeated Bluetooth writes, and continuous device-node restrictions during output model changes |
+| v1.6.0 (prepared) | — | More responsive USB input during bursts of game output, paced Bluetooth controls, and automatic Bluetooth audio capture recovery |
+
+## v1.6.0 Release Notes
+
+### Behavior changes
+
+- Bluetooth rumble, lighting, and trigger commands now share an initial burst of three writes and a sustained rate of 30 writes per second. When a game changes an effect faster than that, the controller receives its latest pending value. Bluetooth audio haptics use a separate path.
+- `dseuhid` can now start under a dedicated service account with device and runtime-directory access. Running as root remains recommended.
+
+### Bug fixes
+
+- USB input could lag in *GTA V Enhanced* during bursts of rumble, lightbar, or trigger updates. The proxy now handles waiting input before sending the next queued USB write in all games.
+- Bluetooth microphone packets could cause phantom button presses, stick movement, or motion input.
+- Adaptive triggers could retain resistance when switching away from a virtual DualSense or DualSense Edge.
+- Mapped keyboard shortcuts such as Shift+A now press modifiers first and release them last when both keys change in the same frame.
+- Games using the virtual DualShock 4 now receive the final finger lift from the touchpad.
+- Unplugging a controller during discovery or initialization now returns `dseuhid` to waiting for a controller.
+- Bluetooth haptics could stay silent after audio capture failed. The user service now retries while the controller is ready and logs a recurring identical error once.
+- `edgemap switch-config` now confirms an output model change when the replacement controller is ready and reports `rebuild-failed` if startup fails.
+- HID clients now receive the requested report ID and descriptor-defined size in DualSense placeholder feature replies. Input and Output report requests no longer receive feature data.
 
 ## v1.5.0 Release Notes
 
@@ -188,9 +208,9 @@ daemon. It follows the controller session in all three output modes. Experimenta
 - `edgemap switch-config` reads and validates a regular file up to 64 KiB under the user account, then sends its source label and complete TOML content in one acknowledged seqpacket
 - dseuhid parses, validates, builds, and commits the received content without opening the source path
 - `Arc<RwLock<MappingConfig>>` — read lock per source/timer transform, write lock on a successful config apply
-- Failed applies keep the previous live content, mapping, runtimes, and output-device setting
+- Failed in-place applies keep the previous live content, mapping, runtimes, and output-device setting
 - Debug snapshots, cached controller/repeat state, and held keyboard output are cleared; turbo/combo/macro runtimes are rebuilt after a successful apply
-- Output-device changes recreate UHID from the retained `ActiveConfig` content
+- Output-device changes recreate UHID from the retained `ActiveConfig` content. The proxy acknowledges the change after kernel startup or reports `rebuild-failed` if startup fails.
 
 ### Turbo System
 - **Turbo (hold-to-repeat)**: hold source → optional delay → toggle source at interval_ms for L2 processing
@@ -251,7 +271,7 @@ Layer 3 (output): TargetCodec::encode_input → UHID_INPUT2
 - Single output or feature-report failures reply with an error or drop that request while the input path keeps running.
 - hidraw disconnect errors (`EIO`, `ENODEV`, `ENXIO`) stop the current proxy and wait for reconnect.
 - Malformed UHID events, UHID read errors, and UHID input write errors stop the current proxy loop.
-- Startup config and required daemon setup failures are fatal. Runtime config-apply failures keep the previous live config.
+- Startup config, required daemon setup, and target rebuild failures are fatal. Failed in-place config changes keep the previous live config.
 - Permission hiding/restoration failures are warning-level unless a direct node restriction call returns an error to the caller.
 
 ### Combo System (v0.0.10)
@@ -301,13 +321,13 @@ Layer 3 (output): TargetCodec::encode_input → UHID_INPUT2
 - Multi-device: warn if more than one DualSense detected
 - Disconnect cooldown: 2-second sleep after hidraw `EIO` / `ENODEV` / `ENXIO`
 
-### Rust Tests (286 default-suite tests, 4 additional environment-dependent tests)
+### Rust Tests (309 default-suite tests, 4 additional environment-dependent tests)
 
 | Target | Tests | Coverage |
 |--------|-------|----------|
 | library | 105 | capabilities, typed config validation/compilation, ownership-aware mapping, bounded loading, control protocol/limits, PCM packets, daemon locks, keycodes, and signalfd shutdown |
-| `dseuhid` | 126 | codec/default-state formats, Bluetooth audio packets and buffering, output-aware PCM lifecycle, device discovery, desired keyboard state, source/timer transforms, deadline scheduling, daemon/session policy, and UHID parsing |
-| `edgemap` | 37 + 4 environment-dependent | XDG paths, declaration-order profile matching, selected/effective apply state, inotify/runtime resynchronization, child reaping, audio filtering/encoding, PipeWire capture, and daemon state transitions |
+| `dseuhid` | 146 | codecs, USB and Bluetooth output scheduling, Bluetooth audio, device discovery, keyboard chord ordering, source/timer transforms, session lifecycle, and UHID reports |
+| `edgemap` | 40 + 4 environment-dependent | XDG paths, profile selection, acknowledged config changes, inotify handling, audio capture recovery, audio filtering/encoding, and PipeWire capture |
 | CLI integration | 18 | help/error streams, ambiguous input rejection, exit behavior, create/validate output, and capabilities TOML |
 
 ### GUI Tests (45 total, PyQt6 offscreen)

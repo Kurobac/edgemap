@@ -8,12 +8,12 @@ DualSense UHID proxy project. Two binaries: `dseuhid` (UHID proxy daemon) and `e
 
 ```bash
 cargo build               # 0 warnings (binaries: dseuhid + edgemap)
-cargo test                # 264 tests total (102 library + 113 dseuhid + 31 edgemap + 18 CLI integration)
+cargo test --locked       # Rust unit and CLI integration tests
 cargo run -- version
 cargo run -- help
 cargo run --bin edgemap -- help  # edgemap CLI help
 PYTHONPATH=gui python3 -m edgemap_gui  # config editor GUI from source (PyQt6)
-QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -p 'test_gui.py' -v  # 44 GUI tests
+QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -p 'test_gui.py' -v
 ```
 
 GitHub CI pins third-party actions and runs `cargo fmt --check`, locked debug builds/tests, the fixed-path installer integration test on a disposable runner, `cargo clippy --locked --all-targets -- -D warnings`, release-tag validation, and the PyQt6 offscreen GUI suite under Python 3.11. Tagged releases repeat the Rust checks, installer test the release binaries that will be staged, verify the tag matches `Cargo.toml`, and publish only after the GUI job succeeds.
@@ -214,9 +214,10 @@ Set `RUST_LOG=info,dseuhid::proxy::output=debug` to see a `USB control output` o
   packets, replacing the v2 boolean. Both daemons must be updated
   together. The control socket remains separate from binary PCM. `pw-cat` must be
   installed for capture; audio process/socket failures are logged. The input proxy
-  continues operating when audio is unavailable. Audio demos live in
-  [`scripts/haptics_audio_demo.py`](../scripts/haptics_audio_demo.py) and
-  [`scripts/speaker_audio_demo.py`](../scripts/speaker_audio_demo.py). Native
+  continues operating when audio is unavailable. The user daemon retries failed
+  capture while the controller is ready, with at least three seconds between
+  attempts. The [speaker demo](../scripts/speaker_audio_demo.py) exercises the
+  experimental speaker path. Native
   PipeWire integration tests are in [`daemon/audio.rs`](../src/bin/edgemap/daemon/audio.rs);
   they are ignored by default and require a live user PipeWire session plus
   `pw-cat` and `pactl`.
@@ -227,7 +228,7 @@ Set `RUST_LOG=info,dseuhid::proxy::output=debug` to see a `USB control output` o
 - Single output or feature-report failures: reply with an error or drop that request while keeping the input path running.
 - hidraw disconnect errors (`EIO`, `ENODEV`, `ENXIO`): stop the current proxy and wait for reconnect.
 - Malformed UHID events, UHID read errors, and UHID input write errors: stop the current proxy loop.
-- Startup config and required daemon setup failures are fatal. Runtime config-apply failures keep the previous live config.
+- Startup config, required daemon setup, and target rebuild failures are fatal. Failed in-place config changes keep the previous live config.
 - Device-node lifecycle failure behavior is documented in `docs/INSTALLATION_TESTING.md`.
 
 ## Quirks

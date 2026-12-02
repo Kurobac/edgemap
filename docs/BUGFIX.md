@@ -876,7 +876,7 @@ This is specific to Sony's `hid-playstation` driver (not a general kernel limita
 
 ---
 
-## #155–#165: Unreleased (after v1.5.0)
+## #155–#165: v1.6.0 (controller I/O, audio recovery, and target switching)
 
 ### #155 — Bluetooth microphone packets could become spurious controller input
 

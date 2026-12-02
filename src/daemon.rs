@@ -89,6 +89,11 @@ use crate::device::{find_dualsense, probe_dualsense, HidrawMonitor, HidrawWait, 
 use shutdown::ShutdownSignal;
 
 pub(crate) fn run(config_path: Option<String>) -> DaemonExit {
+    let hide_physical_nodes = unsafe { libc::getuid() } == 0;
+    if !hide_physical_nodes {
+        warn!("running dseuhid without root is unsupported");
+        warn!("physical controller hiding is disabled");
+    }
     let mut active_config = config_path.map(|path| {
         let active = config::ActiveConfig::read(&path).unwrap_or_else(|e| {
             error!("failed to load startup config: {e}");
@@ -242,7 +247,13 @@ pub(crate) fn run(config_path: Option<String>) -> DaemonExit {
             dev_info.path.display()
         );
 
-        match crate::session::run(&dev_info, &active_config, &shutdown, &mut control) {
+        match crate::session::run(
+            &dev_info,
+            &active_config,
+            &shutdown,
+            &mut control,
+            hide_physical_nodes,
+        ) {
             crate::session::SessionExit::DeviceGone { reset_config } => {
                 if reset_config {
                     active_config = None;

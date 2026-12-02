@@ -29,6 +29,7 @@ pub(crate) fn run(
     active_config: &Option<config::ActiveConfig>,
     shutdown: &ShutdownSignal,
     control: &mut control::ControlServer,
+    hide_physical_nodes: bool,
 ) -> SessionExit {
     let mut hidraw = match HidrawDevice::open(&dev_info.path) {
         Ok(device) => device,
@@ -47,8 +48,10 @@ pub(crate) fn run(
         }
     };
 
-    if let Err(e) = hidraw.restrict_evdev_nodes() {
-        warn!("failed to restrict input nodes: {e}");
+    if hide_physical_nodes {
+        if let Err(e) = hidraw.restrict_evdev_nodes() {
+            warn!("failed to restrict input nodes: {e}");
+        }
     }
 
     run_connected(
@@ -253,7 +256,6 @@ fn prepare_proxy(
         Ok(device) => device,
         Err(e) => {
             error!("failed to open /dev/uhid: {e}");
-            error!("UHID kernel module may be unavailable; verify with: modprobe uhid");
             return Err(());
         }
     };

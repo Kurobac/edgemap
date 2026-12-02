@@ -20,7 +20,8 @@ makepkg -si
 
 ## Runtime and device-node access
 
-- The `dseuhid` daemon requires root; builds, tests, and informational subcommands do not.
+- Running the system service as root is recommended. Non-root operation is unsupported. The daemon skips physical node hiding when run as a non-root user, so games may see both controllers.
+- A dedicated service account needs read/write access to the controller's hidraw node and `/dev/uhid`, plus write access to `/dev/uinput` for keyboard mappings. Device access can be granted through udev rules. With a systemd `User=` override, the unit's existing `RuntimeDirectory=dseuhid` provides a writable `/run/dseuhid` for the lock and sockets.
 - `/run/dseuhid/control.sock` is a mode-0666 Unix `SOCK_SEQPACKET` endpoint.
 - Permission hiding/restoration failures are warning-level unless a direct node restriction call returns an error to the caller.
 - On suspend/resume, the daemon file descriptor survives but udev resets hidraw node permissions. `re_restrict_self()` checks mode `& 0o777` on the first post-resume input packet and reapplies `chmod 000` (#70, #71).

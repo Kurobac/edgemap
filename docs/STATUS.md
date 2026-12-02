@@ -2,9 +2,9 @@
 
 ## Overview
 
-UHID proxy for DualSense and DualSense Edge controllers (PID 0x0CE6 / 0x0DF2) over USB or Bluetooth source hidraw. Two binaries: `dseuhid` (daemon, root) and `edgemap` (user CLI). Reads physical DualSense input via `/dev/hidraw`, decodes it through a source codec, applies mappings from source frames and monotonic timing deadlines, and emits a virtual USB HID target through `/dev/uhid`. Native Sony behavior is preserved through explicit codec paths rather than unconditional raw passthrough.
+UHID proxy for DualSense and DualSense Edge controllers (PID 0x0CE6 / 0x0DF2) over USB or Bluetooth source hidraw. Two binaries: `dseuhid` (system daemon) and `edgemap` (user CLI). Reads physical DualSense input via `/dev/hidraw`, decodes it through a source codec, applies mappings from source frames and monotonic timing deadlines, and emits a virtual USB HID target through `/dev/uhid`. Native Sony behavior is preserved through explicit codec paths rather than unconditional raw passthrough.
 
-Written in Rust. Zero async runtime. Single epoll loop. Root required for `/dev/uhid` and `/dev/hidraw` access (daemon only). Kernel compatibility: tested 7.0, should work 6.7+, may work 5.12+.
+Written in Rust. Zero async runtime. Single epoll loop. The recommended root service hides physical controller nodes. Non-root operation is unsupported and leaves those nodes visible. Kernel compatibility: tested 7.0, should work 6.7+, may work 5.12+.
 
 Bluetooth HD haptics use a four-channel PipeWire sound device managed by the user
 daemon. It follows the controller session in all three output modes. Experimental speaker playback is opt-in.

@@ -72,7 +72,7 @@ fn usage_text() -> String {
             "Options:\n",
             "  -c, --config-path <PATH>  Load a config file; reconnect resets to passthrough\n",
             "\n",
-            "Without a command, start the UHID proxy daemon (requires root).\n",
+            "Without a command, start the UHID proxy daemon (root recommended).\n",
         ),
         env!("CARGO_PKG_VERSION")
     )
@@ -110,11 +110,6 @@ fn main() {
     };
 
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-
-    if unsafe { libc::getuid() } != 0 {
-        error!("dseuhid daemon requires root");
-        std::process::exit(1);
-    }
 
     if let Err(e) =
         proxy::validate_repeat_env().and_then(|()| proxy::bt_haptics_buffer_from_env().map(|_| ()))

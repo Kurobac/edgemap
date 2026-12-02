@@ -248,7 +248,11 @@ fn prepare_proxy(
         }
     };
 
-    let mut report_cache = FeatureReportCache::new();
+    let target_identity = codec_pipeline
+        .target
+        .usb_identity(dev_info, hidraw.report_descriptor());
+    let mut report_cache = FeatureReportCache::from_descriptor(target_identity.report_descriptor)
+        .ok_or_else(|| error!("invalid target HID report descriptor"))?;
     for request in codec_pipeline
         .physical
         .feature_reports_to_cache(codec_pipeline.target)
@@ -282,9 +286,6 @@ fn prepare_proxy(
         .target
         .seed_feature_reports(&mut report_cache);
 
-    let target_identity = codec_pipeline
-        .target
-        .usb_identity(dev_info, hidraw.report_descriptor());
     if let Err(e) = uhid.create(
         &target_identity.name,
         "",

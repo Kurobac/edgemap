@@ -109,7 +109,10 @@ enum CachedReportSource {
 }
 
 impl Proxy {
-    fn get_cached_report(&self, report_id: u8) -> Option<CachedReport> {
+    fn get_cached_report(&self, rtype: u8, report_id: u8) -> Option<CachedReport> {
+        if rtype != crate::uhid::UHID_FEATURE_REPORT {
+            return None;
+        }
         if let Some(data) = self.report_cache.get(report_id) {
             return Some(CachedReport {
                 source: CachedReportSource::PhysicalCache,
@@ -118,7 +121,7 @@ impl Proxy {
         }
         self.codec
             .target
-            .fallback_feature_report(report_id)
+            .fallback_feature_report(report_id, self.report_cache.declared_size(report_id))
             .map(|data| CachedReport {
                 source: CachedReportSource::TargetFallback,
                 data,
@@ -953,7 +956,7 @@ mod tests {
                 keyboard: crate::keyboard::KeyboardDevice::dummy(),
                 mapping: Arc::new(RwLock::new(mapping)),
                 active_config: None,
-                report_cache: FeatureReportCache::new(),
+                report_cache: FeatureReportCache::default(),
                 codec,
                 source_kind: SonyDeviceKind::DualSense,
                 output_device_config: "auto".to_string(),
@@ -2464,14 +2467,22 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         let _guard = EVENT_TEST_LOCK.lock().unwrap();
         DISCONNECTED.store(false, std::sync::atomic::Ordering::SeqCst);
         let (mut proxy, receiver) = test_proxy(MappingConfig::default());
-        let fallback = proxy.codec.target.fallback_feature_report(0x09).unwrap();
+        let fallback = proxy
+            .codec
+            .target
+            .fallback_feature_report(0x09, None)
+            .unwrap();
         proxy.report_cache.insert(0x09, vec![9, 42, 43]);
-        for (id, report, expected, error) in
-            [(1u32, 0x09, vec![9, 42, 43], 0u16), (2, 0xff, vec![], 1)]
-        {
+        for (id, rtype, report, expected, error) in [
+            (1u32, 0, 0x09, vec![9, 42, 43], 0u16),
+            (2, 0, 0xff, vec![], 1),
+            (6, 0, 0x21, vec![0x21, 0, 0, 0, 0], 0),
+            (7, 1, 0x09, vec![], 1), // Output GET must skip the cache.
+            (8, 2, 0x21, vec![], 1), // Input GET must skip target fallbacks.
+        ] {
             let mut event = vec![9, 0, 0, 0];
             event.extend_from_slice(&id.to_le_bytes());
-            event.extend_from_slice(&[report, 0]);
+            event.extend_from_slice(&[report, rtype]);
             send_test_packet(&receiver, &event);
             proxy.handle_uhid_event().unwrap();
             let reply = receive_uhid_packet(&receiver).unwrap();
@@ -2481,7 +2492,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
             assert_eq!(&reply[10..12], &(expected.len() as u16).to_le_bytes());
             assert_eq!(&reply[12..], expected);
         }
-        proxy.report_cache = FeatureReportCache::new();
+        proxy.report_cache = FeatureReportCache::default();
         send_test_packet(&receiver, &[9, 0, 0, 0, 3, 0, 0, 0, 9, 0]);
         proxy.handle_uhid_event().unwrap();
         let reply = receive_uhid_packet(&receiver).unwrap();

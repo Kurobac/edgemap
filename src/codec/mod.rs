@@ -249,9 +249,15 @@ impl TargetCodec {
         }
     }
 
-    pub fn fallback_feature_report(self, report_id: u8) -> Option<Vec<u8>> {
+    pub fn fallback_feature_report(
+        self,
+        report_id: u8,
+        declared_size: Option<usize>,
+    ) -> Option<Vec<u8>> {
         match self {
-            Self::Ds5UsbAuto | Self::Ds5UsbForced => ds5_usb::fallback_feature_report(report_id),
+            Self::Ds5UsbAuto | Self::Ds5UsbForced => {
+                ds5_usb::fallback_feature_report(report_id, declared_size)
+            }
             Self::Ds4Usb => ds4_usb::fallback_feature_report(report_id),
         }
     }
@@ -849,7 +855,7 @@ mod tests {
 
     #[test]
     fn ds4_target_seeds_feature_reports() {
-        let mut cache = FeatureReportCache::new();
+        let mut cache = FeatureReportCache::default();
         TargetCodec::Ds4Usb.seed_feature_reports(&mut cache);
 
         assert_eq!(cache.get(0x02).unwrap().len(), 37);
@@ -861,9 +867,43 @@ mod tests {
     }
 
     #[test]
+    fn ds5_feature_fallbacks_match_the_advertised_report_ids_and_lengths() {
+        for (descriptor, f2_size) in [
+            (descriptor::DS_USB_DESCRIPTOR.as_slice(), 16),
+            (descriptor::DS_EDGE_USB_DESCRIPTOR.as_slice(), 53),
+        ] {
+            let cache = FeatureReportCache::from_descriptor(descriptor).unwrap();
+            for (id, expected) in [
+                (0x08, 48),
+                (0x0a, 27),
+                (0x21, 5),
+                (0x85, 3),
+                (0xf2, f2_size),
+            ] {
+                assert_eq!(cache.declared_size(id), Some(expected));
+                let data = TargetCodec::Ds5UsbAuto
+                    .fallback_feature_report(id, cache.declared_size(id))
+                    .unwrap();
+                assert_eq!(data.len(), expected);
+                assert_eq!(data[0], id);
+                assert!(data[1..].iter().all(|&b| b == 0));
+            }
+            for id in 0..=u8::MAX {
+                let size = cache.declared_size(id);
+                if let Some(data) = TargetCodec::Ds5UsbAuto.fallback_feature_report(id, size) {
+                    assert_eq!(data.first(), Some(&id));
+                    if let Some(size) = size {
+                        assert_eq!(data.len(), size, "report {id:#04x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ds5_target_fallback_uses_fake_pairing_mac() {
         let data = TargetCodec::Ds5UsbAuto
-            .fallback_feature_report(0x09)
+            .fallback_feature_report(0x09, None)
             .unwrap();
 
         assert_eq!(data.len(), 20);
@@ -873,12 +913,16 @@ mod tests {
 
     #[test]
     fn ds4_target_fallback_serves_vendor_probe_reports() {
-        assert!(TargetCodec::Ds4Usb.fallback_feature_report(0x80).is_none());
+        assert!(TargetCodec::Ds4Usb
+            .fallback_feature_report(0x80, None)
+            .is_none());
         assert_eq!(
-            TargetCodec::Ds4Usb.fallback_feature_report(0x81),
+            TargetCodec::Ds4Usb.fallback_feature_report(0x81, None),
             Some(vec![0x81, 0, 0, 0, 0, 0, 0])
         );
-        assert!(TargetCodec::Ds4Usb.fallback_feature_report(0x09).is_none());
+        assert!(TargetCodec::Ds4Usb
+            .fallback_feature_report(0x09, None)
+            .is_none());
     }
 
     #[test]

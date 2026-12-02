@@ -6,6 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use log::{debug, info};
 
 const UHID_DEVICE: &str = "/dev/uhid";
+pub const UHID_FEATURE_REPORT: u8 = 0;
 pub const UHID_EVENT_SIZE: usize = 4384;
 
 #[repr(u32)]

@@ -55,7 +55,7 @@ impl Proxy {
                     }
                     UhidEvent::GetReport { id, rnum, rtype } => {
                         trace!("UHID GET_REPORT received: id={id}, rnum={rnum}, rtype={rtype}");
-                        match self.get_cached_report(rnum) {
+                        match self.get_cached_report(rtype, rnum) {
                             Some(report) => {
                                 match report.source {
                                     CachedReportSource::PhysicalCache => {
@@ -73,7 +73,7 @@ impl Proxy {
                                 }
                             }
                             None => {
-                                warn!("GET_REPORT unavailable; returning error: rnum={rnum}");
+                                warn!("GET_REPORT unavailable; returning error: rtype={rtype}, rnum={rnum}");
                                 if let Err(e) = self.uhid.send_get_report_reply(id, 1, &[]) {
                                     warn!("failed to send GET_REPORT reply: {e}");
                                 }
@@ -94,7 +94,7 @@ impl Proxy {
                             data.len(),
                             report_id_label(data)
                         );
-                        if rtype == 0 {
+                        if rtype == crate::uhid::UHID_FEATURE_REPORT {
                             if let Some(full_data) =
                                 self.codec
                                     .physical

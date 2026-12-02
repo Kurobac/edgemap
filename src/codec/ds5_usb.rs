@@ -272,7 +272,14 @@ impl Ds5UsbOutput {
         Self { raw }
     }
 
-    pub(crate) fn force_audio_haptics(&mut self) {
+    pub(crate) fn into_command(mut self, force_audio: bool) -> OutputCommand {
+        if force_audio {
+            self.force_audio_haptics();
+        }
+        OutputCommand::Ds5Usb(self)
+    }
+
+    fn force_audio_haptics(&mut self) {
         let raw = &mut self.raw;
         if raw.first() != Some(&OUTPUT_REPORT_ID) || raw.len() < 2 {
             return;

@@ -85,8 +85,8 @@ pub struct Proxy {
     last_frame: Option<ControllerFrame>,
     repeat_input: Option<RepeatInput>,
     physical_output_state: PhysicalOutputState,
-    bt_controls: output::BtControls,
-    bt_output_stats: output::BtOutputStats,
+    controls: output::ControlQueue,
+    output_stats: output::ControlOutputStats,
     live_haptics: LiveHaptics,
     speaker_active: bool,
     physical_set_report_unsupported_warned: HashSet<u8>,
@@ -164,8 +164,8 @@ impl Proxy {
             last_frame: None,
             repeat_input,
             physical_output_state,
-            bt_controls: output::BtControls::default(),
-            bt_output_stats: output::BtOutputStats::default(),
+            controls: output::ControlQueue::default(),
+            output_stats: output::ControlOutputStats::default(),
             live_haptics: LiveHaptics::default(),
             speaker_active: false,
             physical_set_report_unsupported_warned: HashSet::new(),
@@ -346,7 +346,7 @@ impl Proxy {
                     .and_then(RepeatInput::next_deadline),
             )
             .chain(self.live_haptics.next_deadline())
-            .chain(self.bt_controls.next_deadline())
+            .chain(self.controls.bt_deadline(self.codec.physical))
             .min()
     }
 
@@ -371,7 +371,11 @@ impl Proxy {
         if haptics_active && DISCONNECTED.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
-        if self.bt_controls.next_deadline().is_some_and(|at| at <= now) {
+        if self
+            .controls
+            .bt_deadline(self.codec.physical)
+            .is_some_and(|at| at <= now)
+        {
             if let Err(error) = self.flush_bt_controls(now) {
                 warn!("failed to send pending Bluetooth control: {error}");
                 if is_disconnect_io_error(&error) {
@@ -418,7 +422,7 @@ impl Proxy {
     }
 
     fn clear_timing_state(&mut self) {
-        self.bt_controls = output::BtControls::default();
+        self.controls = output::ControlQueue::default();
         self.stop_live_haptics();
         self.last_frame = None;
         if let Some(repeat) = self.repeat_input.as_mut() {
@@ -530,7 +534,13 @@ impl Proxy {
         let mut events = [EpollEvent::empty(); 8];
 
         let mut exit_reason = 'run: loop {
-            match ep_fd.wait(&mut events, EpollTimeout::NONE) {
+            // Pending USB work needs another turn even if the game stops writing.
+            let timeout = if self.controls.has_usb_work(self.codec.physical) {
+                EpollTimeout::ZERO
+            } else {
+                EpollTimeout::NONE
+            };
+            match ep_fd.wait(&mut events, timeout) {
                 Ok(n) => {
                     for ev in events.iter().take(n) {
                         let fd_num = ev.data();
@@ -639,6 +649,15 @@ impl Proxy {
             if self.recreate_uhid {
                 break 'run ExitReason::ConfigChanged;
             }
+            // All ready inputs and due timers have run before this synchronous write.
+            if self.controls.has_usb_work(self.codec.physical) {
+                if let Err(error) = self.flush_one_usb_write() {
+                    warn!("failed to send queued USB output: {error}");
+                    if is_disconnect_io_error(&error) {
+                        break 'run ExitReason::DeviceGone;
+                    }
+                }
+            }
             if let Err(error) = Self::arm_timing_timer(&timing_timer, deadline) {
                 error!("{error}");
                 break 'run ExitReason::FatalError;
@@ -647,7 +666,7 @@ impl Proxy {
 
         if exit_reason == ExitReason::ConfigChanged {
             // The next UHID session reuses this controller and may only support DS4 output.
-            if let Err(error) = self.reset_bt_triggers_for_rebuild() {
+            if let Err(error) = self.reset_triggers_for_rebuild() {
                 warn!("failed to release adaptive triggers before device recreation: {error}");
                 if is_disconnect_io_error(&error) {
                     exit_reason = ExitReason::DeviceGone;
@@ -844,6 +863,14 @@ mod tests {
     // Event handlers share the process-wide disconnect flag, like the single production loop.
     static EVENT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    impl Proxy {
+        // One game report followed by the physical dispatch phase of the same turn.
+        pub(super) fn submit_bt_turn(&mut self, data: &[u8], now: Instant) -> io::Result<()> {
+            self.submit_control(data, now)?;
+            self.flush_bt_controls(now)
+        }
+    }
+
     fn packet_pair() -> (OwnedFd, OwnedFd) {
         socketpair(
             AddressFamily::Unix,
@@ -996,6 +1023,150 @@ mod tests {
         // A duplicate readiness observation in the same turn cannot emit again.
         proxy.handle_timing_tick(&mut seq, late).unwrap();
         assert_one_input_packet_then_empty(&receiver);
+    }
+
+    #[test]
+    fn usb_output_burst_yields_for_input_between_physical_writes() {
+        let _guard = EVENT_TEST_LOCK.lock().unwrap();
+        DISCONNECTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (mut proxy, uhid) = test_proxy(MappingConfig::default());
+        let (physical, controller) = packet_pair();
+        proxy.hidraw = HidrawDevice::from_test_fd(physical);
+
+        let mut light = [0; 64];
+        light[..3].copy_from_slice(&[2, 0, 4]);
+        let mut trigger = [0; 64];
+        trigger[..2].copy_from_slice(&[2, 4]);
+        send_test_packet(&uhid, &output_event(&light));
+        trigger[11] = 0x26;
+        send_test_packet(&uhid, &output_event(&trigger));
+        light[45] = 32;
+        send_test_packet(&uhid, &output_event(&light));
+        trigger[11] = 0x05;
+        send_test_packet(&uhid, &output_event(&trigger));
+
+        proxy.handle_uhid_event().unwrap();
+        assert!(receive_uhid_packet(&controller).is_none());
+        proxy.flush_one_usb_write().unwrap();
+        assert_eq!(receive_uhid_packet(&controller).unwrap(), light);
+        assert!(receive_uhid_packet(&controller).is_none());
+
+        let mut input = [0; 64];
+        input[0] = 1;
+        for r2 in [255, 0] {
+            input[6] = r2;
+            input[9] = if r2 == 0 { 0 } else { 8 };
+            send_test_packet(&controller, &input);
+        }
+        proxy.handle_hidraw_input(&mut 0).unwrap();
+        for r2 in [255, 0] {
+            let packet = receive_uhid_packet(&uhid).unwrap();
+            assert_eq!(&packet[..6], &[12, 0, 0, 0, 64, 0]);
+            assert_eq!(packet[6 + 6], r2);
+        }
+        proxy.flush_one_usb_write().unwrap();
+        assert_eq!(receive_uhid_packet(&controller).unwrap(), trigger);
+        assert!(!proxy.controls.has_usb_work(proxy.codec.physical));
+    }
+
+    #[test]
+    fn usb_mixed_light_and_rumble_both_progress_during_continuous_output() {
+        let (mut proxy, uhid) = test_proxy(MappingConfig::default());
+        let (physical, controller) = packet_pair();
+        proxy.hidraw = HidrawDevice::from_test_fd(physical);
+        // GTA V Enhanced alternates these flags. Both touch haptics mode.
+        let mut light = [0; 64];
+        light[..3].copy_from_slice(&[2, 2, 4]);
+        let mut rumble = [0; 64];
+        rumble[..2].copy_from_slice(&[2, 3]);
+        for turn in 0..8 {
+            for i in 0..8 {
+                light[45] = turn * 8 + i;
+                rumble[3] = light[45];
+                send_test_packet(&uhid, &output_event(&light));
+                send_test_packet(&uhid, &output_event(&rumble));
+            }
+            proxy.handle_uhid_event().unwrap();
+            proxy.flush_one_usb_write().unwrap();
+            let packet = receive_uhid_packet(&controller).unwrap();
+            assert_eq!(packet[2], if turn % 2 == 0 { 4 } else { 0 });
+            assert!(receive_uhid_packet(&controller).is_none());
+        }
+        let mut last = Vec::new();
+        while proxy.controls.has_usb_work(proxy.codec.physical) {
+            proxy.flush_one_usb_write().unwrap();
+            last.push(receive_uhid_packet(&controller).unwrap());
+        }
+        assert_eq!(last, [light.to_vec(), rumble.to_vec()]);
+    }
+
+    #[test]
+    fn exhausted_bt_budget_preserves_progress_for_overlapping_controls() {
+        let (mut proxy, uhid, controller, _) = busy_bt_proxy();
+        let mut light = [0; 64];
+        light[..3].copy_from_slice(&[2, 2, 4]);
+        let mut rumble = [0; 64];
+        rumble[..2].copy_from_slice(&[2, 3]);
+        for turn in 0..8 {
+            for i in 0..4 {
+                light[45] = turn * 4 + i;
+                rumble[3] = light[45];
+                send_test_packet(&uhid, &output_event(&light));
+                send_test_packet(&uhid, &output_event(&rumble));
+            }
+            proxy.handle_uhid_event().unwrap();
+            assert!(receive_uhid_packet(&controller).is_none());
+            let due = proxy.next_timing_deadline().unwrap();
+            proxy.handle_timing_tick(&mut 0, due).unwrap();
+            let report = receive_uhid_packet(&controller).unwrap();
+            assert_eq!(report[4], if turn % 2 == 0 { 4 } else { 0 });
+            assert!(receive_uhid_packet(&controller).is_none());
+        }
+        for expected in [light, rumble] {
+            let due = proxy.next_timing_deadline().unwrap();
+            proxy.handle_timing_tick(&mut 0, due).unwrap();
+            assert_eq!(
+                &receive_uhid_packet(&controller).unwrap()[3..66],
+                &expected[1..]
+            );
+        }
+        assert!(proxy.next_timing_deadline().is_none());
+    }
+
+    #[test]
+    fn usb_opaque_reports_and_feature_writes_preserve_order() {
+        let (mut proxy, uhid) = test_proxy(MappingConfig::default());
+        let (physical, controller) = packet_pair();
+        proxy.hidraw = HidrawDevice::from_test_fd(physical);
+        let mut light = [0; 64];
+        light[..3].copy_from_slice(&[2, 0, 4]);
+        let mut newer = light;
+        newer[45] = 80;
+        let short = [2, 4, 0];
+        let mut vendor = [42; 64];
+        vendor[..3].copy_from_slice(&[2, 4, 128]);
+        let reports = [&light[..], &short, &newer, &vendor, &light];
+        for data in reports {
+            send_test_packet(&uhid, &output_event(data));
+        }
+        send_test_packet(&uhid, &[13, 0, 0, 0, 7, 0, 0, 0, 8, 0, 1, 0, 8]);
+        send_test_packet(&uhid, &output_event(&newer));
+        proxy.handle_uhid_event().unwrap();
+        for data in reports {
+            proxy.handle_uhid_event().unwrap();
+            proxy.flush_one_usb_write().unwrap();
+            assert_eq!(receive_uhid_packet(&controller).unwrap(), data);
+        }
+        assert!(receive_uhid_packet(&uhid).is_none());
+        // The socket-backed physical device rejects HIDIOCSFEATURE.
+        assert!(proxy.flush_one_usb_write().is_err());
+        assert_eq!(
+            receive_uhid_packet(&uhid).unwrap(),
+            [14, 0, 0, 0, 7, 0, 0, 0, 1, 0]
+        );
+        proxy.handle_uhid_event().unwrap();
+        proxy.flush_one_usb_write().unwrap();
+        assert_eq!(receive_uhid_packet(&controller).unwrap(), newer);
     }
 
     #[test]
@@ -1297,7 +1468,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         assert_eq!(packet[6 + 8] & 0x20, 0x20);
         assert!(receive_uhid_packet(&receiver).is_none());
         assert!(!DISCONNECTED.load(std::sync::atomic::Ordering::SeqCst));
-        drop(sender);
+        nix::sys::socket::shutdown(sender.as_raw_fd(), nix::sys::socket::Shutdown::Write).unwrap();
         proxy.handle_hidraw_input(&mut seq).unwrap();
         assert!(DISCONNECTED.swap(false, std::sync::atomic::Ordering::SeqCst));
     }
@@ -1347,6 +1518,11 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
                 };
                 send_test_packet(&uhid_peer, &output_event(&game));
                 proxy.handle_uhid_event().unwrap();
+                if physical == PhysicalCodec::Ds5Usb {
+                    proxy.flush_one_usb_write().unwrap();
+                } else {
+                    proxy.flush_bt_controls(Instant::now()).unwrap();
+                }
                 let filtered = receive_uhid_packet(&physical_peer).unwrap();
                 let base =
                     ActiveConfig::from_content("game.toml".into(), base_toml.clone()).unwrap();
@@ -1354,6 +1530,11 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
                 assert!(receive_uhid_packet(&physical_peer).is_none());
                 send_test_packet(&uhid_peer, &output_event(&game));
                 proxy.handle_uhid_event().unwrap();
+                if physical == PhysicalCodec::Ds5Usb {
+                    proxy.flush_one_usb_write().unwrap();
+                } else {
+                    proxy.flush_bt_controls(Instant::now()).unwrap();
+                }
                 let normal = receive_uhid_packet(&physical_peer).unwrap();
                 let size = if target == TargetCodec::Ds4Usb {
                     62
@@ -1736,8 +1917,9 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
             &off,
         ] {
             send_test_packet(&receiver, &output_event(data));
+            proxy.handle_uhid_event().unwrap();
+            proxy.flush_bt_controls(Instant::now()).unwrap();
         }
-        proxy.handle_uhid_event().unwrap();
         for (seq, data) in [&light[..], &off, &empty].iter().enumerate() {
             let packet = receive_uhid_packet(&peer).unwrap();
             assert_eq!(packet[1], (seq as u8) << 4);
@@ -1770,7 +1952,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         for i in 0..400u16 {
             let now = start + Duration::from_micros(2500 * u64::from(i));
             light[45..47].copy_from_slice(&i.to_le_bytes());
-            proxy.submit_bt_control(&light, now).unwrap();
+            proxy.submit_bt_turn(&light, now).unwrap();
             if let Some(report) = receive_uhid_packet(&peer) {
                 writes += 1;
                 assert_eq!(&report[47..49], &i.to_le_bytes());
@@ -1797,7 +1979,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         for i in 0..20 {
             let now = start + Duration::from_secs(2) + Duration::from_millis(50 * i);
             light[45] = i as u8;
-            proxy.submit_bt_control(&light, now).unwrap();
+            proxy.submit_bt_turn(&light, now).unwrap();
             assert_eq!(receive_uhid_packet(&peer).unwrap()[47], i as u8);
             assert!(proxy.next_timing_deadline().is_none());
         }
@@ -1819,7 +2001,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         trigger[11] = 0x26;
         // Repeats do not consume either of the remaining two burst tokens.
         for data in [&light, &light, &light, &rumble, &trigger] {
-            proxy.submit_bt_control(data, now).unwrap();
+            proxy.submit_bt_turn(data, now).unwrap();
         }
         for data in [&light, &rumble, &trigger] {
             assert_eq!(&receive_uhid_packet(&peer).unwrap()[3..50], &data[1..]);
@@ -1827,18 +2009,18 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
 
         // Later requests cover the first pending color entirely.
         light[45] = 20;
-        proxy.submit_bt_control(&light, now).unwrap();
+        proxy.submit_bt_turn(&light, now).unwrap();
         light[45] = 0;
-        proxy.submit_bt_control(&light, now).unwrap();
+        proxy.submit_bt_turn(&light, now).unwrap();
         let mut mixed = rumble;
         mixed[2] = 4;
         mixed[45] = 30;
-        proxy.submit_bt_control(&mixed, now).unwrap();
+        proxy.submit_bt_turn(&mixed, now).unwrap();
         trigger[11] = 5;
-        proxy.submit_bt_control(&trigger, now).unwrap();
+        proxy.submit_bt_turn(&trigger, now).unwrap();
         // The mixed report is still the only writer of rumble; the last color wins.
         light[45] = 80;
-        proxy.submit_bt_control(&light, now).unwrap();
+        proxy.submit_bt_turn(&light, now).unwrap();
         for data in [&mixed, &trigger, &light] {
             let due = proxy.next_timing_deadline().unwrap();
             proxy.handle_timing_tick(&mut 0, due).unwrap();
@@ -1858,7 +2040,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         light[..3].copy_from_slice(&[2, 0, 4]);
         for color in [1, 2, 3, 4, 3] {
             light[45] = color;
-            proxy.submit_bt_control(&light, now).unwrap();
+            proxy.submit_bt_turn(&light, now).unwrap();
         }
         for color in [1, 2, 3] {
             assert_eq!(receive_uhid_packet(&peer).unwrap()[47], color);
@@ -1866,7 +2048,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         assert!(receive_uhid_packet(&peer).is_none());
         let mut rumble = [0; 48];
         rumble[..5].copy_from_slice(&[2, 3, 0, 88, 77]);
-        proxy.submit_bt_control(&rumble, now).unwrap();
+        proxy.submit_bt_turn(&rumble, now).unwrap();
         // Internal mode setup bypasses the exhausted game budget.
         proxy.select_audio_haptics().unwrap();
         assert_eq!(&receive_uhid_packet(&peer).unwrap()[3..7], &[1, 0, 0, 0]);
@@ -1900,9 +2082,9 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
             (TargetCodec::Ds4Usb, ds4.as_slice()),
         ] {
             proxy.codec.target = target;
-            proxy.bt_controls = output::BtControls::default();
+            proxy.controls = output::ControlQueue::default();
             for _ in 0..2 {
-                proxy.send_target_output(data).unwrap();
+                proxy.submit_bt_turn(data, Instant::now()).unwrap();
                 let report = receive_uhid_packet(&peer).unwrap();
                 assert_eq!(&report[3..7], &[0, 4, 0, 0]);
                 assert_eq!(report[41], 0);
@@ -1923,7 +2105,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         active[11] = 0x26;
         active[22] = 0x26;
         for _ in 0..3 {
-            proxy.submit_bt_control(&active, now).unwrap();
+            proxy.submit_bt_turn(&active, now).unwrap();
             assert_eq!(&receive_uhid_packet(&peer).unwrap()[3..50], &active[1..]);
         }
         (proxy, uhid, peer, now)
@@ -1942,7 +2124,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
             other[0] = 2;
             other[1..3].copy_from_slice(&flags);
             for data in [&light, &other, &new_light] {
-                proxy.submit_bt_control(data, now).unwrap();
+                proxy.submit_bt_turn(data, now).unwrap();
             }
             let expected = if light_first {
                 [&new_light, &other]
@@ -1971,7 +2153,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         light[..2].copy_from_slice(&[5, 2]);
         for red in 1..=5 {
             light[6] = red;
-            proxy.submit_bt_control(&light, now).unwrap();
+            proxy.submit_bt_turn(&light, now).unwrap();
         }
         for red in 1..=3 {
             let packet = receive_uhid_packet(&peer).unwrap();
@@ -1999,7 +2181,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         next[48] = 2; // Keep switching enabled, leave the indicators alone.
         next[49] = 0;
         for report in [&indicator, &next] {
-            proxy.submit_bt_control(report, now).unwrap();
+            proxy.submit_bt_turn(report, now).unwrap();
         }
         for report in [&indicator, &next] {
             let due = proxy.next_timing_deadline().unwrap();
@@ -2018,7 +2200,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         off[..2].copy_from_slice(&[2, 0x0c]);
         off[11] = 5;
         off[22] = 5;
-        proxy.submit_bt_control(&off, now).unwrap();
+        proxy.submit_bt_turn(&off, now).unwrap();
         assert!(receive_uhid_packet(&peer).is_none());
 
         let dir = std::env::temp_dir().join(format!("proxy-trigger-switch-{}", std::process::id()));
@@ -2060,8 +2242,8 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         mixed[45] = 35;
         let mut volume = mixed;
         volume[2] = 0;
-        proxy.submit_bt_control(&mixed, now).unwrap();
-        proxy.submit_bt_control(&volume, now).unwrap();
+        proxy.submit_bt_turn(&mixed, now).unwrap();
+        proxy.submit_bt_turn(&volume, now).unwrap();
         proxy.live_haptics.push(
             crate::control::haptics::AudioFrame {
                 haptics: [12; 64],
@@ -2081,7 +2263,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         assert_eq!((light[3], light[4], light[47]), (0, 4, 35));
         assert!(receive_uhid_packet(&peer).is_none());
         assert!(proxy.next_timing_deadline().is_none());
-        proxy.submit_bt_control(&volume, after).unwrap();
+        proxy.submit_bt_turn(&volume, after).unwrap();
         let later = receive_uhid_packet(&peer).unwrap();
         assert_eq!((later[3], later[8]), (0x20, 75));
     }
@@ -2101,6 +2283,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         send_test_packet(&receiver, &output_event(&[2])); // Too short for BT output.
         send_test_packet(&receiver, &output_event(&valid));
         proxy.handle_uhid_event().unwrap();
+        proxy.flush_bt_controls(Instant::now()).unwrap();
         let output = receive_uhid_packet(&physical_peer).unwrap();
         assert_eq!(&output[..3], &[0x31, 0, 0x10]);
         assert_eq!(&output[3..50], &valid[1..]);
@@ -2116,10 +2299,12 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         valid[45] = 68;
         send_test_packet(&receiver, &output_event(&valid));
         proxy.handle_uhid_event().unwrap();
+        assert!(proxy.flush_bt_controls(Instant::now()).is_err());
         assert!(!DISCONNECTED.load(std::sync::atomic::Ordering::SeqCst));
         proxy.hidraw = original;
         send_test_packet(&receiver, &output_event(&valid));
         proxy.handle_uhid_event().unwrap();
+        proxy.flush_bt_controls(Instant::now()).unwrap();
         let output = receive_uhid_packet(&physical_peer).unwrap();
         assert_eq!(&output[3..50], &valid[1..]);
         let input = proxy
@@ -2164,6 +2349,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         // /dev/null cannot serve HIDIOCSFEATURE; the error must be acknowledged.
         send_test_packet(&receiver, &[13, 0, 0, 0, 4, 0, 0, 0, 8, 0, 1, 0, 8]);
         proxy.handle_uhid_event().unwrap();
+        assert!(proxy.flush_one_usb_write().is_err());
         assert_eq!(
             receive_uhid_packet(&receiver).unwrap(),
             [14, 0, 0, 0, 4, 0, 0, 0, 1, 0]

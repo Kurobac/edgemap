@@ -242,18 +242,6 @@ impl TargetCodec {
         }
     }
 
-    pub fn decode_output(
-        self,
-        data: &[u8],
-        force_audio_haptics: bool,
-    ) -> CodecResult<OutputCommand> {
-        let mut output = self.decode_control(data);
-        if force_audio_haptics {
-            output.force_audio_haptics();
-        }
-        Ok(OutputCommand::Ds5Usb(output))
-    }
-
     pub fn seed_feature_reports(self, cache: &mut FeatureReportCache) {
         match self {
             Self::Ds4Usb => ds4_usb::seed_feature_reports(cache),
@@ -596,7 +584,9 @@ mod tests {
 
         let mut usb: Vec<u8> = (0..48).collect();
         usb[0] = 2;
-        let command = TargetCodec::Ds5UsbAuto.decode_output(&usb, false).unwrap();
+        let command = TargetCodec::Ds5UsbAuto
+            .decode_control(&usb)
+            .into_command(false);
         let output = PhysicalCodec::Ds5Bt
             .encode_output(&command, &mut PhysicalOutputState::default())
             .unwrap();
@@ -689,7 +679,7 @@ mod tests {
         ds4[1] = 0x01;
         ds4[4] = 64;
         ds4[5] = 128;
-        let command = TargetCodec::Ds4Usb.decode_output(&ds4, false).unwrap();
+        let command = TargetCodec::Ds4Usb.decode_control(&ds4).into_command(false);
         let mut state = PhysicalOutputState::default();
         let ds5 = PhysicalCodec::Ds5Usb
             .encode_output(&command, &mut state)
@@ -704,7 +694,9 @@ mod tests {
     #[test]
     fn ds5_output_passthrough_is_exposed_through_codec_boundary() {
         let ds5 = [0x02, 0x01, 0x02, 0x03];
-        let command = TargetCodec::Ds5UsbAuto.decode_output(&ds5, false).unwrap();
+        let command = TargetCodec::Ds5UsbAuto
+            .decode_control(&ds5)
+            .into_command(false);
         let mut state = PhysicalOutputState::default();
         let encoded = PhysicalCodec::Ds5Usb
             .encode_output(&command, &mut state)
@@ -713,8 +705,8 @@ mod tests {
         assert_eq!(encoded, ds5);
 
         let short = TargetCodec::Ds5UsbAuto
-            .decode_output(&[2, 0x0f, 4, 80], true)
-            .unwrap();
+            .decode_control(&[2, 0x0f, 4, 80])
+            .into_command(true);
         let filtered = PhysicalCodec::Ds5Usb
             .encode_output(&short, &mut state)
             .unwrap();
@@ -1020,7 +1012,9 @@ mod tests {
         for (i, byte) in usb[1..].iter_mut().enumerate() {
             *byte = (i as u8).wrapping_add(1);
         }
-        let command = TargetCodec::Ds5UsbAuto.decode_output(&usb, false).unwrap();
+        let command = TargetCodec::Ds5UsbAuto
+            .decode_control(&usb)
+            .into_command(false);
         let mut state = PhysicalOutputState::default();
 
         let bt = PhysicalCodec::Ds5Bt
@@ -1054,7 +1048,9 @@ mod tests {
         for (i, byte) in usb[1..].iter_mut().enumerate() {
             *byte = (i as u8).wrapping_add(1);
         }
-        let command = TargetCodec::Ds5UsbAuto.decode_output(&usb, false).unwrap();
+        let command = TargetCodec::Ds5UsbAuto
+            .decode_control(&usb)
+            .into_command(false);
         let mut state = PhysicalOutputState::default();
 
         let bt = PhysicalCodec::Ds5Bt
@@ -1084,7 +1080,9 @@ mod tests {
     fn physical_ds5_bt_output_sequence_increments_and_wraps() {
         let mut usb = [0u8; DS5_USB_OUTPUT_REPORT_MIN_SIZE];
         usb[0] = DS5_USB_OUTPUT_REPORT_ID;
-        let command = TargetCodec::Ds5UsbAuto.decode_output(&usb, false).unwrap();
+        let command = TargetCodec::Ds5UsbAuto
+            .decode_control(&usb)
+            .into_command(false);
         let mut state = PhysicalOutputState::default();
 
         for expected in 0..16u8 {
@@ -1109,7 +1107,7 @@ mod tests {
         ds4[6] = 1;
         ds4[7] = 2;
         ds4[8] = 3;
-        let command = TargetCodec::Ds4Usb.decode_output(&ds4, false).unwrap();
+        let command = TargetCodec::Ds4Usb.decode_control(&ds4).into_command(false);
         let mut state = PhysicalOutputState::default();
 
         let bt = PhysicalCodec::Ds5Bt
@@ -1128,8 +1126,8 @@ mod tests {
     #[test]
     fn physical_ds5_bt_rejects_invalid_ds5_usb_output() {
         let command = TargetCodec::Ds5UsbAuto
-            .decode_output(&[0x02, 0x01], false)
-            .unwrap();
+            .decode_control(&[0x02, 0x01])
+            .into_command(false);
         let mut state = PhysicalOutputState::default();
         assert_eq!(
             PhysicalCodec::Ds5Bt.encode_output(&command, &mut state),
@@ -1138,7 +1136,9 @@ mod tests {
 
         let mut usb = [0u8; DS5_USB_OUTPUT_REPORT_MAX_SIZE];
         usb[0] = 0x31;
-        let command = TargetCodec::Ds5UsbAuto.decode_output(&usb, false).unwrap();
+        let command = TargetCodec::Ds5UsbAuto
+            .decode_control(&usb)
+            .into_command(false);
         assert_eq!(
             PhysicalCodec::Ds5Bt.encode_output(&command, &mut state),
             Err(CodecError::InvalidReport)
@@ -1146,7 +1146,9 @@ mod tests {
 
         let mut usb = [0u8; DS5_USB_OUTPUT_REPORT_MAX_SIZE + 1];
         usb[0] = DS5_USB_OUTPUT_REPORT_ID;
-        let command = TargetCodec::Ds5UsbAuto.decode_output(&usb, false).unwrap();
+        let command = TargetCodec::Ds5UsbAuto
+            .decode_control(&usb)
+            .into_command(false);
         assert_eq!(
             PhysicalCodec::Ds5Bt.encode_output(&command, &mut state),
             Err(CodecError::InvalidReport)

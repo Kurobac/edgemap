@@ -52,6 +52,7 @@ enum SendOutcome {
 
 const TOKEN_PERIOD: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(30));
 const BURST: u32 = 3;
+const USB_QUEUE_LIMIT: usize = 32;
 
 struct PendingControl {
     output: Ds5UsbOutput,
@@ -61,30 +62,37 @@ struct PendingControl {
     force_audio: bool,
 }
 
-pub(super) struct BtControls {
+pub(super) struct ControlQueue {
     sent: SentControls,
     pending: Vec<PendingControl>,
+    // Finish the current dispatch batch while newer arrivals coalesce in the tail.
+    // Otherwise a flood of overlapping light/rumble updates can starve one field.
+    batch_left: usize,
+    // A physical SET_REPORT must follow preceding USB writes and be acknowledged.
+    usb_feature: Option<(u32, Vec<u8>)>,
     // Time at which all three tokens will have been replenished.
     full_at: Instant,
 }
 
-impl Default for BtControls {
+impl Default for ControlQueue {
     fn default() -> Self {
         Self {
             sent: SentControls::default(),
             pending: Vec::new(),
+            usb_feature: None,
+            batch_left: 0,
             full_at: Instant::now(),
         }
     }
 }
 
-impl BtControls {
+impl ControlQueue {
     fn next_token(&self) -> Instant {
         self.full_at - TOKEN_PERIOD * (BURST - 1)
     }
 
-    pub(super) fn next_deadline(&self) -> Option<Instant> {
-        self.pending.first().map(|_| self.next_token())
+    pub(super) fn bt_deadline(&self, physical: PhysicalCodec) -> Option<Instant> {
+        (physical == PhysicalCodec::Ds5Bt && !self.pending.is_empty()).then(|| self.next_token())
     }
 
     fn take_due(&mut self, now: Instant) -> Option<PendingControl> {
@@ -92,10 +100,36 @@ impl BtControls {
             return None;
         }
         self.full_at = self.full_at.max(now) + TOKEN_PERIOD;
+        self.take_next()
+    }
+
+    fn take_next(&mut self) -> Option<PendingControl> {
+        if self.batch_left == 0 {
+            self.batch_left = self.pending.len();
+        }
+        self.batch_left = self.batch_left.checked_sub(1)?;
         Some(self.pending.remove(0))
     }
 
+    pub(super) fn usb_can_read(&self) -> bool {
+        self.pending.len() < USB_QUEUE_LIMIT && self.usb_feature.is_none()
+    }
+
+    pub(super) fn has_usb_work(&self, physical: PhysicalCodec) -> bool {
+        physical == PhysicalCodec::Ds5Usb
+            && (!self.pending.is_empty() || self.usb_feature.is_some())
+    }
+
+    pub(super) fn queue_usb_feature(&mut self, id: u32, data: Vec<u8>) {
+        self.usb_feature = Some((id, data));
+    }
+
     fn enqueue(&mut self, control: PendingControl) -> usize {
+        // Zero marks an ordered USB report. Never merge updates across it.
+        if control.fields == 0 {
+            self.pending.push(control);
+            return 0;
+        }
         // Independent controls keep their place even if both are updated on every game frame.
         if let Some(last) = self
             .pending
@@ -107,12 +141,15 @@ impl BtControls {
                 return 1;
             }
         }
-        // Keep mixed reports in order. Each survivor supplies at least one field
-        // no later report supplies, bounding the queue by the number of valid bits.
+        // Keep mixed reports in order. Within this coalescible tail, each
+        // survivor supplies a field not yet covered by a newer update.
         let before = self.pending.len();
         let mut newer = control.fields;
-        for i in (0..before).rev() {
+        for i in (self.batch_left..before).rev() {
             let fields = self.pending[i].fields;
+            if fields == 0 {
+                break;
+            }
             if fields & !newer == 0 {
                 self.pending.remove(i);
             }
@@ -125,7 +162,7 @@ impl BtControls {
 }
 
 #[derive(Default)]
-pub(super) struct BtOutputStats {
+pub(super) struct ControlOutputStats {
     started: Option<Instant>,
     received: u64,
     written: u64,
@@ -135,12 +172,17 @@ pub(super) struct BtOutputStats {
     failed: u64,
 }
 
-impl BtOutputStats {
-    fn log_if_due(&mut self, now: Instant) {
+impl ControlOutputStats {
+    fn log_if_due(&mut self, now: Instant, physical: PhysicalCodec) {
         let elapsed = now.duration_since(*self.started.get_or_insert(now));
         if elapsed >= Duration::from_secs(5) {
+            let transport = if physical == PhysicalCodec::Ds5Usb {
+                "USB"
+            } else {
+                "BT"
+            };
             debug!(
-                "BT control output: elapsed_ms={}, received={}, written={}, coalesced={}, skipped_lightbar={}, skipped_triggers_off={}, failed={}",
+                "{transport} control output: elapsed_ms={}, received={}, written={}, coalesced={}, skipped_lightbar={}, skipped_triggers_off={}, failed={}",
                 elapsed.as_millis(), self.received, self.written, self.coalesced, self.skipped_lightbar, self.skipped_triggers_off, self.failed
             );
             *self = Self {
@@ -159,80 +201,96 @@ fn output_codec_error(error: crate::codec::CodecError) -> io::Error {
 }
 
 impl Proxy {
-    pub(super) fn send_target_output(&mut self, data: &[u8]) -> io::Result<()> {
-        if self.codec.physical != PhysicalCodec::Ds5Bt {
-            let command = self
-                .codec
-                .target
-                .decode_output(data, self.force_audio_haptics)
-                .map_err(output_codec_error)?;
-            return self.send_output_command(&command);
-        }
-
-        self.submit_bt_control(data, Instant::now())
-    }
-
-    pub(super) fn submit_bt_control(&mut self, data: &[u8], now: Instant) -> io::Result<()> {
-        self.bt_output_stats.log_if_due(now);
-        self.bt_output_stats.received += 1;
+    pub(super) fn submit_control(&mut self, data: &[u8], now: Instant) -> io::Result<()> {
+        let usb = self.codec.physical == PhysicalCodec::Ds5Usb;
+        self.output_stats.log_if_due(now, self.codec.physical);
+        self.output_stats.received += 1;
         let output = self.codec.target.decode_control(data);
-        let (flags, mut kind) = output.control_fields().map_err(|error| {
-            self.bt_output_stats.failed += 1;
-            output_codec_error(error)
-        })?;
+        let (flags, mut kind) = match output.control_fields() {
+            Ok(fields) => fields,
+            Err(_) if usb => (0, Ds5ControlKind::Other),
+            Err(error) => {
+                self.output_stats.failed += 1;
+                return Err(output_codec_error(error));
+            }
+        };
+        let ordering_mask = Ds5UsbOutput::ordering_mask(flags);
+        let fields = if usb && ordering_mask == u64::MAX {
+            // Opaque or order-sensitive USB reports keep their original bytes and position.
+            0
+        } else if flags == 0 {
+            1 << 32 // Bluetooth uses a separate slot for unflagged state.
+        } else {
+            flags
+        };
         if self.codec.target == TargetCodec::Ds4Usb {
             kind = Ds5ControlKind::Other;
         }
-        // Give unflagged reports their own slot, independent of all valid flags.
-        let fields = if flags == 0 { 1 << 32 } else { flags };
-        if let Some((Some(last), skipped)) = self.bt_controls.sent.slot(kind) {
-            if last.is_repeat(output.as_bytes(), now)
-                && !self
-                    .bt_controls
-                    .pending
-                    .iter()
-                    .any(|p| p.fields & fields != 0)
-            {
-                match skipped {
-                    SendOutcome::SkippedLightbar => self.bt_output_stats.skipped_lightbar += 1,
-                    SendOutcome::SkippedTriggersOff => {
-                        self.bt_output_stats.skipped_triggers_off += 1
+        if !usb {
+            if let Some((Some(last), skipped)) = self.controls.sent.slot(kind) {
+                if last.is_repeat(output.as_bytes(), now)
+                    && !self.controls.pending.iter().any(|p| p.fields & fields != 0)
+                {
+                    match skipped {
+                        SendOutcome::SkippedLightbar => self.output_stats.skipped_lightbar += 1,
+                        SendOutcome::SkippedTriggersOff => {
+                            self.output_stats.skipped_triggers_off += 1
+                        }
                     }
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
-
-        self.bt_output_stats.coalesced += self.bt_controls.enqueue(PendingControl {
+        self.output_stats.coalesced += self.controls.enqueue(PendingControl {
             output,
             fields,
-            ordering_mask: Ds5UsbOutput::ordering_mask(flags),
+            ordering_mask,
             kind,
             force_audio: self.force_audio_haptics,
         }) as u64;
-        self.flush_bt_controls(now)
+        Ok(())
     }
 
     pub(super) fn flush_bt_controls(&mut self, now: Instant) -> io::Result<()> {
-        self.bt_output_stats.log_if_due(now);
-        while let Some(control) = self.bt_controls.take_due(now) {
+        self.output_stats.log_if_due(now, self.codec.physical);
+        while let Some(control) = self.controls.take_due(now) {
             // Save the original, before masking rumble. A failed write clears the history.
-            if let Some((slot, _)) = self.bt_controls.sent.slot(control.kind) {
+            if let Some((slot, _)) = self.controls.sent.slot(control.kind) {
                 *slot = Some(SentControl {
                     sent_at: now,
                     report: control.output.as_bytes().to_vec(),
                 });
             }
-            let mut output = control.output;
-            if control.force_audio {
-                output.force_audio_haptics();
-            }
-            if let Err(error) = self.send_output_command(&OutputCommand::Ds5Usb(output)) {
-                self.bt_output_stats.failed += 1;
-                return Err(error);
-            }
-            self.bt_output_stats.written += 1;
+            self.write_control(control)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn flush_one_usb_write(&mut self) -> io::Result<()> {
+        if let Some(control) = self.controls.take_next() {
+            return self.write_control(control);
+        }
+        if let Some((id, data)) = self.controls.usb_feature.take() {
+            let result = self.hidraw.send_feature_report(&data);
+            if let Err(e) = self
+                .uhid
+                .send_set_report_reply(id, u16::from(result.is_err()))
+            {
+                log::warn!("failed to send SET_REPORT reply: {e}");
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    fn write_control(&mut self, control: PendingControl) -> io::Result<()> {
+        if let Err(error) =
+            self.send_output_command(&control.output.into_command(control.force_audio))
+        {
+            self.output_stats.failed += 1;
+            return Err(error);
+        }
+        self.output_stats.written += 1;
         Ok(())
     }
 
@@ -243,7 +301,7 @@ impl Proxy {
             .encode_output(command, &mut self.physical_output_state)
             .map_err(output_codec_error)?;
         if let Err(error) = self.hidraw.write_output(&report) {
-            self.bt_controls.sent = SentControls::default();
+            self.controls.sent = SentControls::default();
             if is_disconnect_io_error(&error) {
                 DISCONNECTED.store(true, Ordering::SeqCst);
             }
@@ -254,15 +312,15 @@ impl Proxy {
 
     pub(super) fn select_audio_haptics(&mut self) -> io::Result<()> {
         self.send_output_command(&OutputCommand::Ds5Usb(Ds5UsbOutput::audio_haptics_mode()))?;
-        for control in &mut self.bt_controls.pending {
+        for control in &mut self.controls.pending {
             control.force_audio = true;
         }
-        self.bt_controls.sent = SentControls::default();
+        self.controls.sent = SentControls::default();
         Ok(())
     }
 
-    pub(super) fn reset_bt_triggers_for_rebuild(&mut self) -> io::Result<()> {
-        if self.codec.physical == PhysicalCodec::Ds5Bt && self.codec.target != TargetCodec::Ds4Usb {
+    pub(super) fn reset_triggers_for_rebuild(&mut self) -> io::Result<()> {
+        if self.codec.target != TargetCodec::Ds4Usb {
             self.send_output_command(&OutputCommand::Ds5Usb(Ds5UsbOutput::triggers_off()))?;
         }
         Ok(())
@@ -270,13 +328,19 @@ impl Proxy {
 
     fn discard_pending_speaker_volume(&mut self) {
         let volume = u64::from(Ds5UsbOutput::SPEAKER_VOLUME);
-        self.bt_controls.pending.retain_mut(|control| {
+        let mut in_batch = self.controls.batch_left;
+        self.controls.pending.retain_mut(|control| {
+            let reserved = in_batch > 0;
+            in_batch = in_batch.saturating_sub(1);
             if control.fields & volume == 0 {
                 return true;
             }
             control.fields &= !volume;
             if control.fields == 0 {
-                self.bt_output_stats.coalesced += 1;
+                if reserved {
+                    self.controls.batch_left -= 1;
+                }
+                self.output_stats.coalesced += 1;
                 return false;
             }
             control.output.clear_speaker_volume_update();
@@ -290,7 +354,7 @@ impl Proxy {
             active,
         )))?;
         self.discard_pending_speaker_volume();
-        self.bt_controls.sent = SentControls::default();
+        self.controls.sent = SentControls::default();
         Ok(())
     }
 
@@ -362,13 +426,13 @@ mod tests {
         let mut light = [0; 48];
         light[..3].copy_from_slice(&[2, 0, 4]);
         proxy
-            .submit_bt_control(&light, start + Duration::from_millis(4999))
+            .submit_bt_turn(&light, start + Duration::from_millis(4999))
             .unwrap();
-        assert_eq!(proxy.bt_output_stats.written, 4);
+        assert_eq!(proxy.output_stats.written, 4);
 
         let boundary = start + Duration::from_secs(5);
-        proxy.submit_bt_control(&light, boundary).unwrap();
-        let stats = &proxy.bt_output_stats;
+        proxy.submit_bt_turn(&light, boundary).unwrap();
+        let stats = &proxy.output_stats;
         assert_eq!(stats.started, Some(boundary));
         assert_eq!(
             (stats.received, stats.skipped_lightbar, stats.written),
@@ -376,8 +440,8 @@ mod tests {
         );
 
         let after_idle = boundary + Duration::from_secs(10);
-        proxy.submit_bt_control(&[], after_idle).unwrap_err();
-        let stats = &proxy.bt_output_stats;
+        proxy.submit_bt_turn(&[], after_idle).unwrap_err();
+        let stats = &proxy.output_stats;
         assert_eq!(stats.started, Some(after_idle));
         assert_eq!(
             (stats.received, stats.failed, stats.skipped_lightbar),

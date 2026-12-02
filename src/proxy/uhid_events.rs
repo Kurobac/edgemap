@@ -1,18 +1,20 @@
 use std::io;
+use std::time::Instant;
 
 use log::{debug, info, trace, warn};
 
 use crate::codec::PhysicalCodec;
 use crate::uhid::UhidEvent;
 
-use super::{
-    hex_prefix, is_disconnect_io_error, report_id_label, CachedReportSource, Proxy, DISCONNECTED,
-};
+use super::{hex_prefix, report_id_label, CachedReportSource, Proxy};
 
 impl Proxy {
     pub(super) fn handle_uhid_event(&mut self) -> io::Result<()> {
         // The fd is level-triggered. Leave room for audio and timer deadlines during output floods.
         for _ in 0..32 {
+            if self.codec.physical == PhysicalCodec::Ds5Usb && !self.controls.usb_can_read() {
+                break;
+            }
             match self.uhid.recv_event() {
                 Ok(Some(event)) => match event {
                     UhidEvent::Start => {
@@ -37,15 +39,11 @@ impl Proxy {
                                 data.len(),
                                 report_id_label(data)
                             );
-                            if let Err(error) = self.send_target_output(data) {
+                            if let Err(error) = self.submit_control(data, Instant::now()) {
                                 warn!(
-                                    "failed to forward output report: target={:?}, controller={:?}, size={}, report_id={}, error={error}",
+                                    "failed to queue output report: target={:?}, controller={:?}, size={}, report_id={}, error={error}",
                                     self.codec.target, self.codec.physical, data.len(), report_id_label(data)
                                 );
-                                if is_disconnect_io_error(&error) {
-                                    info!("controller disconnected");
-                                    break;
-                                }
                             }
                         } else {
                             warn!(
@@ -96,21 +94,14 @@ impl Proxy {
                             data.len(),
                             report_id_label(data)
                         );
-                        let mut reply_err = 0;
                         if rtype == 0 {
                             if let Some(full_data) =
                                 self.codec
                                     .physical
                                     .encode_set_report(self.codec.target, rnum, data)
                             {
-                                if let Err(e) = self.hidraw.send_feature_report(&full_data) {
-                                    warn!("failed to forward SET_REPORT: rnum={rnum}, error={e}");
-                                    reply_err = 1;
-                                    if is_disconnect_io_error(&e) {
-                                        DISCONNECTED
-                                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                                    }
-                                }
+                                self.controls.queue_usb_feature(id, full_data);
+                                break;
                             } else if self.codec.physical == PhysicalCodec::Ds5Bt
                                 && self.physical_set_report_unsupported_warned.insert(rnum)
                             {
@@ -125,11 +116,8 @@ impl Proxy {
                                 );
                             }
                         }
-                        if let Err(e) = self.uhid.send_set_report_reply(id, reply_err) {
+                        if let Err(e) = self.uhid.send_set_report_reply(id, 0) {
                             warn!("failed to send SET_REPORT reply: {e}");
-                        }
-                        if DISCONNECTED.load(std::sync::atomic::Ordering::SeqCst) {
-                            break;
                         }
                     }
                 },

@@ -7,7 +7,7 @@ use log::{debug, info, warn};
 
 use crate::shutdown::unblock_shutdown_signals_in_child;
 
-use super::monitor::associated_input_nodes;
+use super::monitor::{associated_input_nodes, hid_parent};
 
 pub(super) struct NodePermissions {
     sysfs_path: Option<PathBuf>,
@@ -106,7 +106,7 @@ impl NodePermissions {
                 }
             }
 
-            match associated_input_nodes(sysfs) {
+            match hid_parent(sysfs).and_then(|parent| associated_input_nodes(&parent)) {
                 Ok(nodes) => {
                     for node in nodes {
                         if let Some(dev_path) = node.dev_path.filter(|path| path.exists()) {

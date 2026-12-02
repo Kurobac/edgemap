@@ -32,14 +32,17 @@ pub(crate) fn run(
 ) -> SessionExit {
     let mut hidraw = match HidrawDevice::open(&dev_info.path) {
         Ok(device) => device,
-        Err(e) if is_controller_gone_error(&e) => {
-            warn!("failed to open controller: {e}");
+        Err((operation, e)) if is_controller_gone_error(&e) => {
+            warn!("controller disconnected during initialization: path={}, operation={operation}, error={e}", dev_info.path.display());
             return SessionExit::DeviceGone {
                 reset_config: false,
             };
         }
-        Err(e) => {
-            error!("failed to open hidraw device: {e}");
+        Err((operation, e)) => {
+            error!(
+                "controller initialization failed: path={}, operation={operation}, error={e}",
+                dev_info.path.display()
+            );
             return SessionExit::Fatal;
         }
     };
@@ -134,7 +137,14 @@ pub(crate) fn run_connected(
             .map_err(|()| proxy::ExitReason::FatalError)
             .and_then(
                 |init| match wait_for_target_start(&init.uhid, &hidraw, shutdown) {
-                    Ok(StartOutcome::Started) => Ok(init),
+                    Ok(StartOutcome::Started) => {
+                        info!(
+                            "virtual HID device started: controller={}, output={}",
+                            init.source_kind.name(),
+                            init.output_device_config
+                        );
+                        Ok(init)
+                    }
                     Ok(StartOutcome::DeviceGone) => Err(proxy::ExitReason::DeviceGone),
                     Ok(StartOutcome::Shutdown) => Err(proxy::ExitReason::UserShutdown),
                     Err(e) => {
@@ -301,8 +311,8 @@ fn prepare_proxy(
         return Err(());
     }
 
-    info!(
-        "virtual HID device created: name={}, output={}",
+    debug!(
+        "virtual HID device creation submitted: name={}, output={}",
         target_identity.name, target_identity.label
     );
 
@@ -358,9 +368,10 @@ mod tests {
 
     #[test]
     fn controller_probe_preserves_ioctl_errno_for_session_classification() {
-        let err = HidrawDevice::open(std::path::Path::new("/dev/null"))
+        let (operation, err) = HidrawDevice::open(std::path::Path::new("/dev/null"))
             .err()
             .expect("regular character device does not implement HIDIOCGRAWINFO");
+        assert_eq!(operation, "HIDIOCGRAWINFO");
         assert_eq!(err.raw_os_error(), Some(libc::ENOTTY));
         assert!(!is_controller_gone_error(&err));
     }

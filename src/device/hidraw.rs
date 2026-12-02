@@ -83,22 +83,22 @@ pub struct HidrawDevice {
 }
 
 impl HidrawDevice {
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path) -> Result<Self, (&'static str, io::Error)> {
         let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
-            .open(path)?;
+            .open(path)
+            .map_err(|e| ("open hidraw node", e))?;
 
         let fd = OwnedFd::from(file);
         let raw_fd = fd.as_raw_fd();
         let mut devinfo = HidrawDevinfo::default();
-        hidraw_get_raw_info(raw_fd, &mut devinfo)
-            .inspect_err(|e| debug!("HIDIOCGRAWINFO failed: {e}"))?;
+        hidraw_get_raw_info(raw_fd, &mut devinfo).map_err(|e| ("HIDIOCGRAWINFO", e))?;
 
         let sysfs_path = find_sysfs_hidraw(path);
-        let report_desc = hidraw_get_report_descriptor(raw_fd)
-            .inspect_err(|e| debug!("failed to read HID descriptor: {e}"))?;
+        let report_desc =
+            hidraw_get_report_descriptor(raw_fd).map_err(|e| ("read HID descriptor", e))?;
 
         let device = Self {
             fd,
@@ -108,23 +108,22 @@ impl HidrawDevice {
 
         if devinfo.bustype == BUS_USB {
             let mut buf = [0u8; 64];
+            let operation = "read first USB input report";
             match device.read_input(&mut buf) {
                 Ok(64) if buf[0] == 0x01 => {
                     debug!("device check passed: first USB input report valid");
                 }
-                Ok(0) => return Err(io::Error::from_raw_os_error(libc::ENODEV)),
+                Ok(0) => return Err((operation, io::Error::from_raw_os_error(libc::ENODEV))),
                 Ok(n) => {
-                    return Err(io::Error::other(format!(
-                        "unexpected first USB report: {n} bytes"
-                    )));
+                    return Err((
+                        operation,
+                        io::Error::other(format!("unexpected first USB report: {n} bytes")),
+                    ));
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     debug!("device check deferred: no USB input available");
                 }
-                Err(e) => {
-                    debug!("first USB input read failed: {e}");
-                    return Err(e);
-                }
+                Err(e) => return Err((operation, e)),
             }
         } else {
             debug!("first input report check skipped for non-USB source");

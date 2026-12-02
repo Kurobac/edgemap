@@ -152,11 +152,14 @@ impl AssociatedInputNode {
     }
 }
 
-pub(super) fn associated_input_nodes(hidraw_sysfs: &Path) -> io::Result<Vec<AssociatedInputNode>> {
+pub(super) fn hid_parent(hidraw_sysfs: &Path) -> io::Result<UdevDevice> {
     let hid_parent = std::fs::canonicalize(hidraw_sysfs.join("device"))?;
-    let parent = UdevDevice::from_syspath(&hid_parent)?;
+    UdevDevice::from_syspath(&hid_parent)
+}
+
+pub(super) fn associated_input_nodes(parent: &UdevDevice) -> io::Result<Vec<AssociatedInputNode>> {
     let mut enumerator = Enumerator::new()?;
-    enumerator.match_parent(&parent)?;
+    enumerator.match_parent(parent)?;
     enumerator.match_subsystem("input")?;
 
     let mut nodes = Vec::new();
@@ -183,9 +186,25 @@ fn input_nodes_state(hidraw_path: &Path) -> io::Result<InputNodesState> {
     let Some(sysfs) = find_sysfs_hidraw(hidraw_path) else {
         return Ok(InputNodesState::Removed);
     };
-    let nodes = match associated_input_nodes(&sysfs) {
+    input_nodes_state_at(hidraw_path, &sysfs)
+}
+
+fn input_nodes_state_at(hidraw_path: &Path, sysfs: &Path) -> io::Result<InputNodesState> {
+    let parent = match hid_parent(sysfs) {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV)) => {
+            return Ok(InputNodesState::Removed);
+        }
+        result => result,
+    };
+    let nodes = match parent.and_then(|parent| associated_input_nodes(&parent)) {
         Ok(nodes) => nodes,
         Err(_) if !hidraw_path.exists() => return Ok(InputNodesState::Removed),
+        Err(e)
+            if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV))
+                && !sysfs.join("device").try_exists()? =>
+        {
+            return Ok(InputNodesState::Removed)
+        }
         Err(error) => return Err(error),
     };
     if nodes.is_empty() {
@@ -208,4 +227,23 @@ fn input_nodes_state(hidraw_path: &Path) -> io::Result<InputNodesState> {
         return Ok(InputNodesState::Pending);
     }
     Ok(InputNodesState::Ready)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_sysfs_parent_means_removed_even_with_a_present_devnode() {
+        let path = Path::new("/dev/null");
+        let dir = std::env::temp_dir();
+        let sysfs = dir.join(format!("missing-hid-parent-{}", std::process::id()));
+        std::fs::create_dir(&sysfs).unwrap();
+        let result = input_nodes_state_at(path, &sysfs);
+        std::fs::remove_dir(&sysfs).unwrap();
+        assert!(matches!(result, Ok(InputNodesState::Removed)));
+        assert!(
+            matches!(input_nodes_state_at(path, path), Err(e) if e.raw_os_error() == Some(libc::ENOTDIR))
+        );
+    }
 }

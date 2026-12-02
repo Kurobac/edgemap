@@ -2,6 +2,7 @@ use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -126,23 +127,57 @@ fn capture_command(sink_name: &str, device: HapticsDevice) -> Command {
     command
 }
 
+#[derive(Default)]
+struct AudioLog {
+    last_failure: Mutex<Option<String>>,
+}
+
+impl AudioLog {
+    fn update_failure(&self, failure: Option<&str>) -> bool {
+        let mut last = self.last_failure.lock().unwrap();
+        if last.as_deref() == failure {
+            return false;
+        }
+        *last = failure.map(str::to_owned);
+        true
+    }
+
+    fn failed(&self, message: &str) {
+        if self.update_failure(Some(message)) {
+            log::error!("Bluetooth audio bridge failed: {message}");
+        }
+    }
+
+    fn capture_started(&self, sink_name: &str) {
+        if self.update_failure(None) {
+            log::info!("Bluetooth haptics capture recovered: sink={sink_name}");
+        } else {
+            log::info!("Bluetooth haptics capture started: sink={sink_name}, quad 48000 Hz");
+        }
+    }
+}
+
 fn run_capture(
     stop: UnixStream,
     socket: UnixDatagram,
     sink_name: &str,
     device: HapticsDevice,
     speaker_demo: bool,
+    audio_log: &AudioLog,
 ) -> io::Result<()> {
     let mut speaker = speaker_demo.then(speaker::Speaker::new).transpose()?;
     socket.set_nonblocking(true)?;
-    let mut capture = Capture(capture_command(sink_name, device).spawn()?);
+    let child = capture_command(sink_name, device)
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("could not start pw-cat: {e}")))?;
+    let mut capture = Capture(child);
     let mut output = capture.0.stdout.take().expect("piped pw-cat output");
     let mut filter = RearPcm::new();
     let mut frame = [0i8; PCM_SAMPLES];
     let mut frame_used = 0;
     let mut bytes = [0u8; 8192 + 16];
     let mut used = 0;
-    log::info!("Bluetooth haptics capture started: sink={sink_name}, quad 48000 Hz");
+    let mut streaming = false;
     let result = (|| {
         loop {
             let mut fds = [
@@ -189,7 +224,12 @@ fn run_capture(
                                 speaker,
                             },
                         ) {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                if !streaming {
+                                    audio_log.capture_started(sink_name);
+                                    streaming = true;
+                                }
+                            }
                             // Drop a late block instead of stalling the audio graph.
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                             // A connected Unix datagram returns ECONNREFUSED
@@ -210,6 +250,10 @@ fn run_capture(
         }
     })();
     let _ = send_pcm(&socket, &[0; PCM_SAMPLES]);
+    drop(capture);
+    if streaming {
+        log::info!("Bluetooth haptics capture stopped: sink={sink_name}");
+    }
     result
 }
 
@@ -219,24 +263,30 @@ struct AudioBridge {
 }
 
 impl AudioBridge {
-    fn start(device: HapticsDevice) -> io::Result<Self> {
+    fn start(device: HapticsDevice, audio_log: Arc<AudioLog>) -> io::Result<Self> {
         let (stop, worker_stop) = UnixStream::pair()?;
         let worker = std::thread::Builder::new()
             .name("bt-haptics".into())
             .spawn(move || {
                 let result = (|| {
                     let socket = UnixDatagram::unbound()?;
-                    socket.connect("/run/dseuhid/haptics.sock")?;
+                    socket.connect("/run/dseuhid/haptics.sock").map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!("could not connect to haptics socket: {e}"),
+                        )
+                    })?;
                     run_capture(
                         worker_stop,
                         socket,
                         SINK_NAME,
                         device,
                         std::env::var("EDGEMAP_SPEAKER_DEMO").as_deref() == Ok("1"),
+                        &audio_log,
                     )
                 })();
                 if let Err(error) = result {
-                    log::error!("Bluetooth audio bridge stopped: {error}");
+                    audio_log.failed(&error.to_string());
                 }
             })?;
         Ok(Self {
@@ -252,7 +302,6 @@ impl Drop for AudioBridge {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        log::info!("Bluetooth haptics sink destroyed");
     }
 }
 
@@ -261,6 +310,7 @@ pub(super) struct AudioManager {
     device: Option<HapticsDevice>,
     bridge: Option<AudioBridge>,
     retry_after: Option<Instant>,
+    log: Arc<AudioLog>,
 }
 
 impl AudioManager {
@@ -272,10 +322,11 @@ impl AudioManager {
         &mut self,
         device: Option<HapticsDevice>,
         now: Instant,
-        start: impl FnOnce(HapticsDevice) -> io::Result<AudioBridge>,
+        start: impl FnOnce(HapticsDevice, Arc<AudioLog>) -> io::Result<AudioBridge>,
     ) {
         if self.device != device {
             self.bridge = None; // Stop and join the old capture before starting the next.
+            self.log = Arc::default();
             self.device = device;
             self.retry_after = None;
         }
@@ -291,9 +342,11 @@ impl AudioManager {
         }
         self.bridge = None;
         self.retry_after = Some(now + RESTART_INTERVAL);
-        match start(device) {
+        match start(device, Arc::clone(&self.log)) {
             Ok(bridge) => self.bridge = Some(bridge),
-            Err(error) => log::error!("cannot start Bluetooth audio bridge: {error}"),
+            Err(error) => self
+                .log
+                .failed(&format!("could not start capture worker: {error}")),
         }
     }
 }
@@ -303,14 +356,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn consecutive_audio_failures_are_reported_once_until_change_or_recovery() {
+        let log = AudioLog::default();
+        assert!(log.update_failure(Some("missing pw-cat")));
+        assert!(!log.update_failure(Some("missing pw-cat")));
+        assert!(log.update_failure(Some("PCM socket unavailable")));
+        assert!(!log.update_failure(Some("PCM socket unavailable")));
+        log.capture_started("test");
+        assert!(log.update_failure(Some("PCM socket unavailable")));
+    }
+
+    #[test]
     fn audio_retries_spawn_and_worker_failures_only_while_device_is_wanted() {
         let mut manager = AudioManager::default();
         let device = Some(HapticsDevice::DualSense);
         let now = Instant::now();
-        manager.update_at(device, now, |_| Err(io::Error::other("spawn failed")));
-        manager.update_at(device, now, |_| panic!("retried too early"));
+        manager.update_at(device, now, |_, _| Err(io::Error::other("spawn failed")));
+        manager.update_at(device, now, |_, _| panic!("retried too early"));
         let retry = now + RESTART_INTERVAL;
-        manager.update_at(device, retry, |_| {
+        manager.update_at(device, retry, |_, _| {
             let (stop, _) = UnixStream::pair()?;
             Ok(AudioBridge {
                 stop,
@@ -321,8 +385,8 @@ mod tests {
         while !worker.is_finished() {
             std::thread::yield_now();
         }
-        manager.update_at(device, retry, |_| panic!("worker restart loop"));
-        manager.update_at(device, retry + RESTART_INTERVAL, |_| {
+        manager.update_at(device, retry, |_, _| panic!("worker restart loop"));
+        manager.update_at(device, retry + RESTART_INTERVAL, |_, _| {
             let (stop, mut peer) = UnixStream::pair()?;
             Ok(AudioBridge {
                 stop,
@@ -339,17 +403,17 @@ mod tests {
             .as_ref()
             .unwrap()
             .is_finished());
-        manager.update_at(device, retry + RESTART_INTERVAL * 3, |_| {
+        manager.update_at(device, retry + RESTART_INTERVAL * 3, |_, _| {
             panic!("duplicate worker")
         });
-        manager.update_at(None, retry + RESTART_INTERVAL * 3, |_| {
+        manager.update_at(None, retry + RESTART_INTERVAL * 3, |_, _| {
             panic!("device disconnected")
         });
         assert!(manager.bridge.is_none());
         manager.update_at(
             Some(HapticsDevice::DualSenseEdge),
             retry + RESTART_INTERVAL * 3,
-            |d| {
+            |d, _| {
                 assert_eq!(d, HapticsDevice::DualSenseEdge);
                 Err(io::Error::other("new session"))
             },
@@ -368,6 +432,7 @@ mod tests {
             "edgemap.test-missing-opus",
             HapticsDevice::DualSenseEdge,
             true,
+            &AudioLog::default(),
         )
         .unwrap_err();
         assert!(
@@ -420,7 +485,14 @@ mod tests {
         let (stop, worker_stop) = UnixStream::pair().unwrap();
         let thread_name = name.clone();
         let worker = std::thread::spawn(move || {
-            run_capture(worker_stop, sender, &thread_name, device, speaker_demo)
+            run_capture(
+                worker_stop,
+                sender,
+                &thread_name,
+                device,
+                speaker_demo,
+                &AudioLog::default(),
+            )
         });
         // Always stop/join the capture, even when an assertion below fails.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -509,6 +581,7 @@ mod tests {
                     };
                     stdin.write_all(&quad(values)).unwrap();
                 }
+                close_receiver.then_some(stdin)
             });
             let mut energy = [0u64; 2];
             let mut silent_frames = 0;
@@ -546,7 +619,7 @@ mod tests {
                     Err(e) => panic!("{e}"),
                 }
             }
-            writer.join().unwrap();
+            let playback_input = writer.join().unwrap();
             if speaker_demo {
                 assert!(speaker_frames >= 60, "speaker frames: {speaker_frames}");
                 assert!(combined_frames >= 30, "combined frames: {combined_frames}");
@@ -558,10 +631,13 @@ mod tests {
             assert_eq!(active_channels, [true, true]);
             assert!(silent_frames >= 10, "{silent_frames}");
             eprintln!("quad capture verified: energy={energy:?}, silent frames={silent_frames}");
-            if close_receiver {
+            if let Some(mut stdin) = playback_input {
                 // Reproduce a proxy session ending before its control-state
-                // notification has stopped the capture worker.
+                // notification. Send another block so an idle PipeWire graph
+                // actually attempts the write to the closed receiver.
                 drop(receiver);
+                stdin.write_all(&[0; 512 * 16]).unwrap();
+                drop(stdin);
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while !worker.is_finished() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));

@@ -153,7 +153,9 @@ Set `RUST_LOG=info,dseuhid::proxy::output=debug` to see a `USB control output` o
   Unix datagram `ECONNREFUSED` ends the old capture normally. While control state
   still requests audio, the daemon checks capture liveness on its normal wakeups
   and retries failed starts or exited workers at most once every three seconds.
-  A device change cancels the old capture and resets the retry interval.
+  A device change cancels the old capture and resets the retry interval. Repeated
+  identical failures are logged once per device session. The first audio frame
+  successfully sent after a failure marks recovery and clears the previous error.
 - `daemon/audio.rs` runs `pw-cat` in the user's PipeWire session as an Audio/Sink:
   interleaved F32LE, 48 kHz, FL/FR/RL/RR. A 255-tap Hamming-windowed sinc low-pass
   (1250 Hz cutoff, about 2.65 ms group delay) precedes 16:1 decimation of RL/RR to

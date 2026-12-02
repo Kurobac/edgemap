@@ -1,7 +1,7 @@
 use std::io;
 use std::time::Instant;
 
-use log::{debug, info, trace, warn};
+use log::{debug, trace, warn};
 
 use crate::codec::PhysicalCodec;
 use crate::uhid::UhidEvent;
@@ -18,7 +18,7 @@ impl Proxy {
             match self.uhid.recv_event() {
                 Ok(Some(event)) => match event {
                     UhidEvent::Start => {
-                        info!("virtual HID device started");
+                        debug!("additional UHID_START received");
                     }
                     UhidEvent::Stop => {
                         return Err(io::Error::new(

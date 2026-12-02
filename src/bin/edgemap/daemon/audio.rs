@@ -3,6 +3,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::process::{Child, Command, Stdio};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use dseuhid::control::haptics::{send_audio, send_pcm, AudioFrame, PCM_SAMPLES};
 
@@ -11,6 +12,7 @@ use dseuhid::control::HapticsDevice;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
 const SINK_NAME: &str = "edgemap.dualsense";
+const RESTART_INTERVAL: Duration = Duration::from_secs(3);
 const INPUT_RATE: usize = 48_000;
 const DECIMATION: usize = 16;
 const TAPS: usize = 255;
@@ -258,20 +260,40 @@ impl Drop for AudioBridge {
 pub(super) struct AudioManager {
     device: Option<HapticsDevice>,
     bridge: Option<AudioBridge>,
+    retry_after: Option<Instant>,
 }
 
 impl AudioManager {
     pub(super) fn update(&mut self, device: Option<HapticsDevice>) {
-        if device == self.device {
+        self.update_at(device, Instant::now(), AudioBridge::start);
+    }
+
+    fn update_at(
+        &mut self,
+        device: Option<HapticsDevice>,
+        now: Instant,
+        start: impl FnOnce(HapticsDevice) -> io::Result<AudioBridge>,
+    ) {
+        if self.device != device {
+            self.bridge = None; // Stop and join the old capture before starting the next.
+            self.device = device;
+            self.retry_after = None;
+        }
+        let Some(device) = device else { return };
+        if self
+            .bridge
+            .as_ref()
+            .and_then(|b| b.worker.as_ref())
+            .is_some_and(|w| !w.is_finished())
+            || self.retry_after.is_some_and(|at| now < at)
+        {
             return;
         }
-        self.device = device;
         self.bridge = None;
-        if let Some(device) = device {
-            match AudioBridge::start(device) {
-                Ok(bridge) => self.bridge = Some(bridge),
-                Err(error) => log::error!("cannot start Bluetooth audio bridge: {error}"),
-            }
+        self.retry_after = Some(now + RESTART_INTERVAL);
+        match start(device) {
+            Ok(bridge) => self.bridge = Some(bridge),
+            Err(error) => log::error!("cannot start Bluetooth audio bridge: {error}"),
         }
     }
 }
@@ -279,6 +301,61 @@ impl AudioManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_retries_spawn_and_worker_failures_only_while_device_is_wanted() {
+        let mut manager = AudioManager::default();
+        let device = Some(HapticsDevice::DualSense);
+        let now = Instant::now();
+        manager.update_at(device, now, |_| Err(io::Error::other("spawn failed")));
+        manager.update_at(device, now, |_| panic!("retried too early"));
+        let retry = now + RESTART_INTERVAL;
+        manager.update_at(device, retry, |_| {
+            let (stop, _) = UnixStream::pair()?;
+            Ok(AudioBridge {
+                stop,
+                worker: Some(std::thread::spawn(|| {})),
+            })
+        });
+        let worker = manager.bridge.as_ref().unwrap().worker.as_ref().unwrap();
+        while !worker.is_finished() {
+            std::thread::yield_now();
+        }
+        manager.update_at(device, retry, |_| panic!("worker restart loop"));
+        manager.update_at(device, retry + RESTART_INTERVAL, |_| {
+            let (stop, mut peer) = UnixStream::pair()?;
+            Ok(AudioBridge {
+                stop,
+                worker: Some(std::thread::spawn(move || {
+                    let _ = peer.read(&mut [0]);
+                })),
+            })
+        });
+        assert!(!manager
+            .bridge
+            .as_ref()
+            .unwrap()
+            .worker
+            .as_ref()
+            .unwrap()
+            .is_finished());
+        manager.update_at(device, retry + RESTART_INTERVAL * 3, |_| {
+            panic!("duplicate worker")
+        });
+        manager.update_at(None, retry + RESTART_INTERVAL * 3, |_| {
+            panic!("device disconnected")
+        });
+        assert!(manager.bridge.is_none());
+        manager.update_at(
+            Some(HapticsDevice::DualSenseEdge),
+            retry + RESTART_INTERVAL * 3,
+            |d| {
+                assert_eq!(d, HapticsDevice::DualSenseEdge);
+                Err(io::Error::other("new session"))
+            },
+        );
+        assert!(manager.retry_after.is_some());
+    }
 
     #[test]
     #[ignore = "requires libopus.so.0 to be unavailable in an isolated filesystem"]

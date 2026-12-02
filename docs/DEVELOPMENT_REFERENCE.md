@@ -150,8 +150,10 @@ Set `RUST_LOG=info,dseuhid::proxy::output=debug` to see a `USB control output` o
   physical DualSense/Edge for auto and DS4 targets. Forced DualSense uses 0x0ce6.
   A model change recreates the sink under the same stable name.
   If the connected PCM receiver closes before the control notification arrives,
-  Unix datagram `ECONNREFUSED` ends the old capture normally. It does not retry
-  or attach the old worker to a new session; control state owns the next start.
+  Unix datagram `ECONNREFUSED` ends the old capture normally. While control state
+  still requests audio, the daemon checks capture liveness on its normal wakeups
+  and retries failed starts or exited workers at most once every three seconds.
+  A device change cancels the old capture and resets the retry interval.
 - `daemon/audio.rs` runs `pw-cat` in the user's PipeWire session as an Audio/Sink:
   interleaved F32LE, 48 kHz, FL/FR/RL/RR. A 255-tap Hamming-windowed sinc low-pass
   (1250 Hz cutoff, about 2.65 ms group delay) precedes 16:1 decimation of RL/RR to

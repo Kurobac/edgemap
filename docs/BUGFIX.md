@@ -723,3 +723,223 @@ This is specific to Sony's `hid-playstation` driver (not a general kernel limita
 **Root cause:** The unified logging rewrite reintroduced direct interpolation for config paths in reload and control-request messages, bypassing the v1.2.1 control-character escaping boundary.
 
 **Fix:** Route every untrusted log value through a display wrapper that escapes control characters, and add a regression test covering newline, tab, and quote characters. (`0b5970f`)
+
+---
+
+## #132–#147: v1.3.1 (mapping, daemon state, and packaging)
+
+### #132 — Release staging could remove a directory it did not create
+
+**Root cause:** The staging script checked whether the destination existed before creating it. Failure cleanup could then remove a directory another process had created in the meantime.
+
+**Fix:** Claim the resolved destination with a single `mkdir` and clean it up only if that call succeeded. (`e7fb220`)
+
+### #133 — Split touchpad turbo missed presses and child remaps could fire twice
+
+**Root cause:** Turbo read a physical snapshot taken before the left/right buttons were derived. The compiler also processed split children in both the generic and split mapping passes.
+
+**Fix:** Derive the touched side before taking the snapshot and compile each child mapping once in the split pass. (`0582b79`)
+
+### #134 — Mapping validation accepted targets the compiler could not use
+
+**Root cause:** Validation and compilation interpreted target strings separately. For example, a combo output could pass validation with a mode such as `split` that the compiler could not emit.
+
+**Fix:** Use one typed target parser and check which target types each mapping context accepts. Reserve `key:` for keyboard targets. (`b38abdc`)
+
+### #135 — Valid TOML syntax could change profile priority
+
+**Root cause:** The fix in #43 recovered profile order by scanning raw `[profiles.NAME]` lines. Quoted names and trailing comments could defeat that scan and change which matching profile won.
+
+**Fix:** Iterate the parsed TOML profiles in declaration order. (`b38abdc`)
+
+### #136 — A malformed daemon config could partially replace working profiles
+
+**Root cause:** The loader silently used defaults for some malformed fields and skipped profiles it failed to parse. A reload could therefore replace the working profile list with an incomplete one.
+
+**Fix:** Validate the root and profile schemas and replace daemon state only after the whole file loads successfully. (`b38abdc`)
+
+### #137 — An invalid profile could repeatedly reapply the base mapping
+
+**Root cause:** edgemap compared the selected profile path with the path it actually applied. When the base config was active as a fallback, those paths differed on every profile scan.
+
+**Fix:** Track the selected profile, acknowledged config, and last failure separately. Recheck the candidate while keeping the acknowledged fallback active. (`b38abdc`)
+
+### #138 — edgemap could miss the control socket appearing during startup
+
+**Root cause:** The runtime directory could appear between the initial existence check and installation of the parent-directory watch. Its creation event was then lost.
+
+**Fix:** Recheck the directory and socket after installing watches and resynchronize their state on later wakeups. (`b38abdc`)
+
+### #139 — dseuhid accepted ambiguous startup arguments
+
+**Root cause:** The startup parser skipped unrecognized arguments and returned at the first config path, ignoring trailing arguments or a second `-c`.
+
+**Fix:** Parse the entire argument list and report unknown options, unexpected arguments, and repeated config paths before starting the daemon. (`b38abdc`)
+
+### #140 — Concurrent `create-config` calls could overwrite the destination
+
+**Root cause:** `edgemap create-config` checked whether the path existed and then opened it for writing. A file created between those operations could be truncated, and a dangling symlink passed the existence check.
+
+**Fix:** Create the destination with exclusive creation so an existing directory entry is preserved and only one concurrent creator succeeds. (`b38abdc`)
+
+### #141 — Releasing one mapping could clear an output still held by another
+
+**Root cause:** Remaps, combos, physical buttons, and macros updated shared outputs separately. A macro release could clear a held button or key, and trigger contributions could overwrite each other in rule order.
+
+**Fix:** Combine active button and key owners for each frame. Read trigger sources from the frozen snapshot and use the maximum analog contribution per target. (`4a6307c`)
+
+### #142 — Turbo and macro transitions waited for the next physical input report
+
+**Root cause:** Timed mapping steps advanced when a source frame arrived. A gap in physical reports delayed a press or release, even when its deadline had passed.
+
+**Fix:** Schedule turbo, macro, and Bluetooth repeat deadlines on one monotonic timer. A late wakeup computes the current phase and emits at most one due input report. (`4a6307c`)
+
+### #143 — Switching mappings could repeat input from the old config
+
+**Root cause:** A successful in-place switch replaced the mapping but retained the cached Bluetooth repeat report and previously held keyboard state.
+
+**Fix:** Clear the repeat frame and release held keys when committing the new mapping. (`4a6307c`)
+
+### #144 — Default gamepad state put both sticks at full deflection
+
+**Root cause:** The derived default initialized all four unsigned stick axes to zero. Their center value is 128.
+
+**Fix:** Initialize all four axes to 128 and keep the triggers released. (`9f93cd6`)
+
+### #145 — DualSense headphone detection was inverted
+
+**Root cause:** The USB decoder, also used for normalized Bluetooth input, treated a clear headphone bit as connected.
+
+**Fix:** Read bit 0 of status byte 54 as active-high on both transports. (`9f93cd6`)
+
+### #146 — A completed GUI save could be lost after a crash
+
+**Root cause:** The editor synced the temporary file before replacing the target but left the parent directory entry unsynced.
+
+**Fix:** Sync the parent directory after the atomic replacement before reporting success. (`9f93cd6`)
+
+### #147 — Release archives omitted the GPLv3 license
+
+**Root cause:** The release staging script did not copy the license into the packaged tree.
+
+**Fix:** Include `LICENSE` at the archive root and verify its contents during staging. (`06bf956`)
+
+---
+
+## #148–#151: v1.4.0 (Bluetooth audio bridge development)
+
+### #148 — The optional speaker dependency prevented ordinary edgemap startup
+
+**Root cause:** The experimental speaker encoder linked libopus into the executable, so the loader required it even for CLI commands and PCM-only haptics.
+
+**Fix:** Load libopus when speaker capture starts and report a missing library or symbol to that caller. (`fb2a622`)
+
+### #149 — Bluetooth audio capture could outlive its controller session during a profile switch
+
+**Root cause:** While waiting for a config acknowledgement, edgemap consumed disconnect and reconnect messages but passed only the final state to the audio manager. A reconnect with the same model could leave capture attached to the old receiver.
+
+**Fix:** Pass each intermediate control state to the audio manager so it stops the old capture and starts one for the new session. (`74db51a`)
+
+### #150 — Bluetooth haptics could play a queued block too early after overflow
+
+**Root cause:** Dropping the oldest audio block left its deadline attached to the new queue head.
+
+**Fix:** Advance the playback deadline by one block period whenever overflow discards the head. (`74db51a`)
+
+### #151 — Short Bluetooth haptic effects were intermittently missed in Genshin Impact
+
+**Root cause:** Repeated activity-page switches exposed missed effects with the controller's PCM buffer set to 32.
+
+**Fix:** Use 64 as the default PCM buffer setting. Short effects were more reliable at that value in the same test. (`948f06c`)
+
+---
+
+## #152–#154: v1.5.0 (Bluetooth output and target changes)
+
+### #152 — Failure to select forced audio haptics at startup could stop input
+
+**Root cause:** The initial haptics-mode write treated an ordinary output error as a fatal proxy failure.
+
+**Fix:** Keep input running with game-controlled haptics and request config reapplication. A physical disconnect still ends the session. (`d84c22d`)
+
+### #153 — Assassin’s Creed Shadows filled the virtual controller’s output queue over Bluetooth
+
+**Root cause:** The game alternated identical lightbar updates and commands to disable both adaptive triggers. Forwarding every repeat to the physical controller backed up the virtual DualSense Edge output queue.
+
+**Fix:** For Bluetooth sources with a DualSense or Edge target, track the two report types independently and skip identical repeats within 100 ms of a successful write. (`c7cf634`)
+
+### #154 — Switching output models briefly exposed the physical controller
+
+**Root cause:** Changing `output_device` tore down the physical session along with UHID. Cleanup restored physical node permissions before the replacement session restricted them again.
+
+**Fix:** Keep the hidraw handle and permission snapshots for the physical connection while rebuilding the virtual devices. (`aa4a3fe`)
+
+---
+
+## #155–#165: Unreleased (after v1.5.0)
+
+### #155 — Bluetooth microphone packets could become spurious controller input
+
+**Root cause:** DualSense uses report ID `0x31` for both controller state and microphone data. The input decoder treated the microphone payload as buttons, axes, and sensors.
+
+**Fix:** Recognize microphone subtype `0x02` in the low nibble of the second byte and skip it before updating the input sequence or mapped state. (`4a23988`)
+
+### #156 — Bursts of changing Bluetooth control reports bypassed the repeat filter
+
+**Root cause:** The v1.5.0 filter covered two exact repeat patterns. Changing lightbar, trigger, and rumble reports still caused a physical write per update.
+
+**Fix:** Share a per-controller budget of three initial writes and 30 writes/s thereafter. Coalesce superseded fields while preserving independent updates and drain pending controls on the timer. (`16181f9`)
+
+### #157 — Adaptive trigger resistance could persist after an output model change
+
+**Root cause:** The physical controller retained the last trigger effect across a virtual device rebuild. A pending trigger-off command could be discarded with the old session.
+
+**Fix:** Release both adaptive triggers before rebuilding a virtual DualSense target on a connected controller. (`16181f9`, `6715a98`)
+
+### #158 — USB output bursts delayed input in GTA V Enhanced
+
+**Root cause:** The proxy issued synchronous USB writes while draining game output. A burst of rumble, lightbar, or trigger updates could delay reading the next physical input.
+
+**Fix:** Service ready input first and dispatch one queued USB write per event-loop turn. Coalesce superseded control values while preserving the order of opaque reports and forwarded feature requests. (`6715a98`)
+
+### #159 — Keyboard chords could deliver the main key before its modifier
+
+**Root cause:** The virtual keyboard sorted changes by numeric keycode and synced each event separately. For example, `A` could reach a client before `Left Shift` in the same mapped chord.
+
+**Fix:** Press modifiers first, release them last, and send one `SYN_REPORT` for the frame’s changes. (`aebb589`)
+
+### #160 — The DS4 target missed the final touchpad finger lift
+
+**Root cause:** The encoder wrote a touch-record count of zero when both contacts became inactive. A reader then skipped the record containing the final release.
+
+**Fix:** Emit one DS4 touch record even when both contacts are marked lifted. (`5960fef`)
+
+### #161 — Unplugging during controller discovery or initialization could stop dseuhid
+
+**Root cause:** A disappearing HID parent surfaced as a discovery error. During hidraw initialization, wrapping ioctl/read errors lost the OS error number used to recognize a disconnect, and an initial USB EOF was treated as an invalid report.
+
+**Fix:** Treat a vanished HID parent and initial USB EOF as removal. Preserve the OS error and the failing operation so the session can return to discovery on disconnect. (`77f74c0`, `9112d19`)
+
+### #162 — Bluetooth haptics could stay silent after capture failed
+
+**Root cause:** edgemap checked whether the requested audio device had changed, so a failed start or exited capture worker could go unnoticed while the same controller remained ready.
+
+**Fix:** Check worker liveness on daemon wakeups and retry while the device still requests audio, with at least three seconds between attempts for that device. (`1ab54a9`)
+
+### #163 — `switch-config` could report success before the replacement target started
+
+**Root cause:** A target-changing request was acknowledged while the old proxy was still handling it. The caller could receive success even if creating or starting the replacement failed.
+
+**Fix:** Defer success until the kernel sends `UHID_START` and the new proxy is ready. Reply `rebuild-failed` if the requested rebuild fails. (`f279e61`)
+
+### #164 — HID GET_REPORT replies could have the wrong type, ID, or length
+
+**Root cause:** The proxy looked up feature data by report ID alone, including for Input and Output GETs. DualSense placeholder replies also began with zero and used hard-coded lengths that could disagree with the active descriptor.
+
+**Fix:** Use the cache and fallbacks only for Feature GETs. Prefix DS5 placeholders with the requested ID and use the virtual descriptor’s declared size when available. (`2ca88c0`)
+
+### #165 — A persistent audio capture failure flooded the log with retry messages
+
+**Root cause:** Each Bluetooth audio retry logged the same failure again, and capture startup was announced before any audio had reached the receiver.
+
+**Fix:** Suppress consecutive identical failures for the device session and announce recovery after the first successful audio frame. (`9112d19`)

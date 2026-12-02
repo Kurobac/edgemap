@@ -94,11 +94,11 @@ impl HidrawDevice {
         let raw_fd = fd.as_raw_fd();
         let mut devinfo = HidrawDevinfo::default();
         hidraw_get_raw_info(raw_fd, &mut devinfo)
-            .map_err(|e| io::Error::new(e.kind(), format!("HIDIOCGRAWINFO failed: {e}")))?;
+            .inspect_err(|e| debug!("HIDIOCGRAWINFO failed: {e}"))?;
 
         let sysfs_path = find_sysfs_hidraw(path);
         let report_desc = hidraw_get_report_descriptor(raw_fd)
-            .map_err(|e| io::Error::new(e.kind(), format!("failed to read HID descriptor: {e}")))?;
+            .inspect_err(|e| debug!("failed to read HID descriptor: {e}"))?;
 
         let device = Self {
             fd,
@@ -112,6 +112,7 @@ impl HidrawDevice {
                 Ok(64) if buf[0] == 0x01 => {
                     debug!("device check passed: first USB input report valid");
                 }
+                Ok(0) => return Err(io::Error::from_raw_os_error(libc::ENODEV)),
                 Ok(n) => {
                     return Err(io::Error::other(format!(
                         "unexpected first USB report: {n} bytes"
@@ -121,10 +122,8 @@ impl HidrawDevice {
                     debug!("device check deferred: no USB input available");
                 }
                 Err(e) => {
-                    return Err(io::Error::new(
-                        e.kind(),
-                        format!("USB device not responding: {e}"),
-                    ));
+                    debug!("first USB input read failed: {e}");
+                    return Err(e);
                 }
             }
         } else {

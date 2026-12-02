@@ -223,6 +223,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn controller_probe_preserves_ioctl_errno_for_session_classification() {
+        let err = HidrawDevice::open(std::path::Path::new("/dev/null"))
+            .err()
+            .expect("regular character device does not implement HIDIOCGRAWINFO");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTTY));
+        assert!(!is_controller_gone_error(&err));
+    }
+
+    #[test]
     fn controller_open_retries_only_device_gone_errors() {
         for errno in [libc::ENOENT, libc::EIO, libc::ENODEV, libc::ENXIO] {
             assert!(is_controller_gone_error(

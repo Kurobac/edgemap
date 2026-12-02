@@ -1,19 +1,20 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, RwLock};
 
 use log::{debug, error, info, trace, warn};
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags, EpollTimeout};
 use nix::sys::timerfd::{ClockId, Expiration, TimerFd, TimerFlags, TimerSetTimeFlags};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 
 use crate::codec::{
     CodecError, CodecPipeline, ControllerFrame, FeatureReportCache, PhysicalOutputState,
     TargetCodec,
 };
 use crate::config::ActiveConfig;
-use crate::control::{ControlRequest, ControlServer};
+use crate::control::{ControlRequest, ControlServer, PendingRequest};
 use crate::device::{HidrawDevice, SonyDeviceKind};
 use crate::mapping::MappingConfig;
 use crate::shutdown::ShutdownSignal;
@@ -37,11 +38,11 @@ use runtime::{MappingRuntimes, ALL_BUTTONS};
 #[cfg(test)]
 use repeat::{advance_repeat_report, parse_repeat_hz, parse_repeat_mode, RepeatMode, RepeatTarget};
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum ExitReason {
     UserShutdown,
     DeviceGone,
-    ConfigChanged,
+    ConfigChanged(PendingRequest),
     FatalError,
 }
 
@@ -53,8 +54,13 @@ impl fmt::Display for EscapedLogValue<'_> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConfigApply {
+    Applied,
+    RebuildTarget,
+}
+
 pub(crate) struct ProxyInit {
-    pub(crate) hidraw: HidrawDevice,
     pub(crate) uhid: UhidDevice,
     pub(crate) keyboard: crate::keyboard::KeyboardDevice,
     pub(crate) mapping: Arc<RwLock<MappingConfig>>,
@@ -78,7 +84,6 @@ pub struct Proxy {
     source_kind: SonyDeviceKind,
     output_device_config: String,
     force_audio_haptics: bool,
-    recreate_uhid: bool,
     keyboard: crate::keyboard::KeyboardDevice,
     last_snapshot: Option<crate::model::GamepadState>,
     last_output: Option<crate::model::GamepadState>,
@@ -120,9 +125,8 @@ impl Proxy {
             })
     }
 
-    pub(crate) fn new(init: ProxyInit) -> Self {
+    pub(crate) fn new(hidraw: HidrawDevice, init: ProxyInit) -> Self {
         let ProxyInit {
-            hidraw,
             uhid,
             keyboard,
             mapping,
@@ -157,7 +161,6 @@ impl Proxy {
             source_kind,
             output_device_config,
             force_audio_haptics,
-            recreate_uhid: false,
             keyboard,
             last_snapshot: None,
             last_output: None,
@@ -173,18 +176,14 @@ impl Proxy {
         }
     }
 
-    pub fn forget_restore_on_physical_disconnect(&mut self) {
-        self.hidraw.clear_restored_paths();
-    }
-
-    pub(crate) fn into_rebuild_parts(self) -> (HidrawDevice, Option<ActiveConfig>) {
-        (self.hidraw, self.active_config)
+    pub(crate) fn into_hidraw(self) -> HidrawDevice {
+        self.hidraw
     }
 
     fn apply_active_config(
         &mut self,
         active_config: ActiveConfig,
-    ) -> Result<(), (&'static str, String)> {
+    ) -> Result<ConfigApply, (&'static str, String)> {
         let cfg = match active_config.parse() {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -209,7 +208,13 @@ impl Proxy {
                 return Err(("mapping-failed", e));
             }
         };
-        let new_output_device = cfg.output_device.clone();
+        if cfg.output_device != self.output_device_config {
+            info!(
+                "virtual HID target change requested: previous={}, requested={}",
+                self.output_device_config, cfg.output_device
+            );
+            return Ok(ConfigApply::RebuildTarget);
+        }
         let new_runtimes = MappingRuntimes::from_mapping(&new_mapping);
         if cfg.force_audio_haptics && !self.force_audio_haptics {
             self.select_audio_haptics()
@@ -229,17 +234,8 @@ impl Proxy {
             repeat.clear();
         }
         self.keyboard.sync(&HashSet::new());
-        if new_output_device != self.output_device_config {
-            info!(
-                "output device changed: previous={}, current={}",
-                self.output_device_config, new_output_device
-            );
-            info!("virtual HID device recreation requested");
-            self.recreate_uhid = true;
-        }
-        self.output_device_config = new_output_device;
         self.runtimes = new_runtimes;
-        Ok(())
+        Ok(ConfigApply::Applied)
     }
 
     fn log_button_diff(
@@ -433,7 +429,12 @@ impl Proxy {
         self.keyboard.sync(&HashSet::new());
     }
 
-    pub fn run(&mut self, shutdown: &ShutdownSignal, control: &mut ControlServer) -> ExitReason {
+    pub fn run(
+        &mut self,
+        shutdown: &ShutdownSignal,
+        control: &mut ControlServer,
+        switch: &mut Option<PendingRequest>,
+    ) -> ExitReason {
         DISCONNECTED.store(false, std::sync::atomic::Ordering::SeqCst);
 
         let mut control_state = control.state();
@@ -441,6 +442,10 @@ impl Proxy {
             if let Err(error) = self.select_audio_haptics() {
                 if is_disconnect_io_error(&error) {
                     return ExitReason::DeviceGone;
+                }
+                if switch.is_some() {
+                    error!("could not apply requested audio haptics mode: {error}");
+                    return ExitReason::FatalError;
                 }
                 warn!("could not enable forced audio haptics: {error}; continuing with game-controlled haptics");
                 self.force_audio_haptics = false;
@@ -463,14 +468,11 @@ impl Proxy {
             }
         };
 
-        let hidraw_bfd = unsafe { BorrowedFd::borrow_raw(self.hidraw.as_raw_fd()) };
-        let uhid_bfd = unsafe { BorrowedFd::borrow_raw(self.uhid.as_raw_fd()) };
-
         let hidraw_event = EpollEvent::new(
             EpollFlags::EPOLLIN | EpollFlags::EPOLLERR | EpollFlags::EPOLLHUP,
             1,
         );
-        if let Err(e) = ep_fd.add(hidraw_bfd, hidraw_event) {
+        if let Err(e) = ep_fd.add(self.hidraw.as_fd(), hidraw_event) {
             error!("failed to register hidraw fd with epoll: {e}");
             return ExitReason::FatalError;
         }
@@ -479,7 +481,7 @@ impl Proxy {
             EpollFlags::EPOLLIN | EpollFlags::EPOLLERR | EpollFlags::EPOLLHUP,
             2,
         );
-        if let Err(e) = ep_fd.add(uhid_bfd, uhid_event) {
+        if let Err(e) = ep_fd.add(self.uhid.as_fd(), uhid_event) {
             error!("failed to register UHID fd with epoll: {e}");
             return ExitReason::FatalError;
         }
@@ -525,9 +527,15 @@ impl Proxy {
         } else {
             None
         };
+        if switch.is_some() {
+            control_state.needs_config = false;
+        }
         control_state.uhid_ready = true;
         control_state.bt_haptics = pcm_receiver.as_ref().and(haptics_device);
         control.set_state(control_state);
+        if let Some(pending) = switch.take() {
+            control.reply_ok(pending.client.as_raw_fd(), &pending.request);
+        }
         info!("proxy started");
 
         let mut seq: u8 = 0;
@@ -576,15 +584,16 @@ impl Proxy {
                                 error!("control socket fd reported a poll failure");
                                 break 'run ExitReason::FatalError;
                             }
-                            if let Err(e) = self.handle_control_requests(control) {
-                                error!("control socket event handler failed: {e}");
-                                break 'run ExitReason::FatalError;
+                            match self.handle_control_requests(control) {
+                                Ok(Some(pending)) => break 'run ExitReason::ConfigChanged(pending),
+                                Ok(None) => {}
+                                Err(e) => {
+                                    error!("control socket event handler failed: {e}");
+                                    break 'run ExitReason::FatalError;
+                                }
                             }
                             if DISCONNECTED.load(std::sync::atomic::Ordering::SeqCst) {
                                 break 'run ExitReason::DeviceGone;
-                            }
-                            if self.recreate_uhid {
-                                break 'run ExitReason::ConfigChanged;
                             }
                         } else if fd_num == 4 {
                             if ev.events().intersects(failure) {
@@ -646,9 +655,6 @@ impl Proxy {
                 }
                 deadline = self.next_timing_deadline();
             }
-            if self.recreate_uhid {
-                break 'run ExitReason::ConfigChanged;
-            }
             // All ready inputs and due timers have run before this synchronous write.
             if self.controls.has_usb_work(self.codec.physical) {
                 if let Err(error) = self.flush_one_usb_write() {
@@ -664,16 +670,21 @@ impl Proxy {
             }
         };
 
-        if exit_reason == ExitReason::ConfigChanged {
+        if let ExitReason::ConfigChanged(pending) = &exit_reason {
             // The next UHID session reuses this controller and may only support DS4 output.
             if let Err(error) = self.reset_triggers_for_rebuild() {
                 warn!("failed to release adaptive triggers before device recreation: {error}");
                 if is_disconnect_io_error(&error) {
+                    control.reply_error(
+                        pending.client.as_raw_fd(),
+                        "not-ready",
+                        "controller session ended",
+                    );
                     exit_reason = ExitReason::DeviceGone;
                 }
             }
         }
-        if exit_reason == ExitReason::DeviceGone {
+        if matches!(exit_reason, ExitReason::DeviceGone) {
             self.live_haptics = LiveHaptics::default();
         }
         self.clear_timing_state();
@@ -681,10 +692,12 @@ impl Proxy {
         exit_reason
     }
 
-    fn handle_control_requests(&mut self, control: &mut ControlServer) -> io::Result<()> {
+    fn handle_control_requests(
+        &mut self,
+        control: &mut ControlServer,
+    ) -> io::Result<Option<PendingRequest>> {
         for pending in control.drain_requests()? {
-            let request = pending.request;
-            let result = match &request {
+            let result = match &pending.request {
                 ControlRequest::SwitchConfig(active_config) => {
                     info!(
                         "control request received: action=switch-config, source={}",
@@ -694,19 +707,31 @@ impl Proxy {
                 }
             };
             match result {
-                Ok(()) => {
-                    control.reply_ok(pending.client, &request);
+                Ok(ConfigApply::RebuildTarget) => {
+                    control.set_state(crate::control::ControlState {
+                        uhid_ready: false,
+                        bt_haptics: None,
+                        ..control.state()
+                    });
+                    return Ok(Some(pending));
+                }
+                Ok(ConfigApply::Applied) => {
+                    control.reply_ok(pending.client.as_raw_fd(), &pending.request);
                     let mut state = control.state();
                     state.needs_config = false;
                     control.set_state(state);
                 }
                 Err((code, _detail)) => {
                     error!("control request failed: code={code}");
-                    control.reply_error(pending.client, code, public_control_error_message(code));
+                    control.reply_error(
+                        pending.client.as_raw_fd(),
+                        code,
+                        public_control_error_message(code),
+                    );
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn handle_hidraw_input(&mut self, seq: &mut u8) -> io::Result<()> {
@@ -911,31 +936,31 @@ mod tests {
     fn test_proxy(mapping: MappingConfig) -> (Proxy, OwnedFd) {
         let hidraw_file = std::fs::File::open("/dev/null").unwrap();
         let hidraw = HidrawDevice::from_test_fd(OwnedFd::from(hidraw_file));
-        let (uhid_fd, receiver) = socketpair(
-            AddressFamily::Unix,
-            SockType::SeqPacket,
-            None,
-            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
-        )
-        .unwrap();
+        let (init, receiver) = test_proxy_init(mapping);
+        (Proxy::new(hidraw, init), receiver)
+    }
+
+    fn test_proxy_init(mapping: MappingConfig) -> (ProxyInit, OwnedFd) {
+        let (uhid_fd, receiver) = packet_pair();
         let codec = CodecPipeline {
             source: SourceCodec::Ds5Usb,
             physical: PhysicalCodec::Ds5Usb,
             target: TargetCodec::Ds5UsbAuto,
         };
-        let proxy = Proxy::new(ProxyInit {
-            hidraw,
-            uhid: UhidDevice::from_test_fd(uhid_fd),
-            keyboard: crate::keyboard::KeyboardDevice::dummy(),
-            mapping: Arc::new(RwLock::new(mapping)),
-            active_config: None,
-            report_cache: FeatureReportCache::new(),
-            codec,
-            source_kind: SonyDeviceKind::DualSense,
-            output_device_config: "auto".to_string(),
-            force_audio_haptics: false,
-        });
-        (proxy, receiver)
+        (
+            ProxyInit {
+                uhid: UhidDevice::from_test_fd(uhid_fd),
+                keyboard: crate::keyboard::KeyboardDevice::dummy(),
+                mapping: Arc::new(RwLock::new(mapping)),
+                active_config: None,
+                report_cache: FeatureReportCache::new(),
+                codec,
+                source_kind: SonyDeviceKind::DualSense,
+                output_device_config: "auto".to_string(),
+                force_audio_haptics: false,
+            },
+            receiver,
+        )
     }
 
     fn prime_runtime_and_repeat(proxy: &mut Proxy, frame: &ControllerFrame, start: Instant) {
@@ -1196,10 +1221,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            proxy.run(&ShutdownSignal::new().unwrap(), &mut server),
+        assert!(matches!(
+            proxy.run(&ShutdownSignal::new().unwrap(), &mut server, &mut None),
             ExitReason::FatalError
-        );
+        ));
         // No timerfd was armed before the first batch. Its due repeat must run
         // after the first reply and before the second batch reaches STOP.
         for (kind, id) in [
@@ -1285,7 +1310,6 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
             assert_eq!(proxy.active_config.as_ref(), Some(&original));
             assert!(!proxy.force_audio_haptics);
             assert_eq!(proxy.output_device_config, "auto");
-            assert!(!proxy.recreate_uhid);
             assert!(proxy.last_frame.is_some());
             assert!(proxy.last_snapshot.as_ref().unwrap().button(Button::Cross));
             assert!(proxy.last_output.as_ref().unwrap().button(Button::Circle));
@@ -1314,7 +1338,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
     }
 
     #[test]
-    fn output_target_change_requests_recreation_and_retains_config_content() {
+    fn target_change_leaves_the_previous_mapping_and_keyboard_intact() {
         for output in ["auto", "dualsense", "dualshock4"] {
             let (mut proxy, _) = test_proxy(MappingConfig::default());
             proxy.keyboard.sync(&HashSet::from([57]));
@@ -1323,22 +1347,19 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
                 format!("version = 2\noutput_device = \"{output}\"\n[cross]\nremap = \"circle\"\n"),
             )
             .unwrap();
-            proxy.apply_active_config(config.clone()).unwrap();
-            assert_eq!(proxy.recreate_uhid, output != "auto");
-            assert_eq!(proxy.output_device_config, output);
-            assert_eq!(proxy.active_config.as_ref(), Some(&config));
-            assert_eq!(
-                proxy.keyboard.recorded_key_events(),
-                [(57, true), (57, false)]
-            );
-            let frame = frame_with(&[crate::model::Button::Cross]);
-            let report = proxy.encode_frame(&frame, Instant::now(), false, 1);
-            assert_eq!(report[8] & 0x60, 0x40);
-            // Once a recreation request has been consumed, reapplying the same target
-            // must not request another recreation.
-            proxy.recreate_uhid = false;
-            proxy.apply_active_config(config).unwrap();
-            assert!(!proxy.recreate_uhid);
+            let action = proxy.apply_active_config(config.clone()).unwrap();
+            if output == "auto" {
+                assert_eq!(action, ConfigApply::Applied);
+                assert_eq!(proxy.active_config.as_ref(), Some(&config));
+                assert_eq!(
+                    proxy.keyboard.recorded_key_events(),
+                    [(57, true), (57, false)]
+                );
+            } else {
+                assert_eq!(action, ConfigApply::RebuildTarget);
+                assert!(proxy.active_config.is_none());
+                assert_eq!(proxy.keyboard.recorded_key_events(), [(57, true)]);
+            }
         }
     }
 
@@ -1363,11 +1384,11 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
                 format!("version = 2\noutput_device = \"{output}\"\n"),
             )
             .unwrap();
-            proxy.apply_active_config(config.clone()).unwrap();
-            assert!(proxy.recreate_uhid);
-            let retained_config;
-            (physical, retained_config) = proxy.into_rebuild_parts();
-            assert_eq!(retained_config, Some(config));
+            assert_eq!(
+                proxy.apply_active_config(config).unwrap(),
+                ConfigApply::RebuildTarget
+            );
+            physical = proxy.into_hidraw();
             assert_eq!(receive_uhid_packet(&virtual_peer), Some(vec![])); // EOF
             assert_eq!(physical.as_raw_fd(), original_fd);
             assert_eq!(mode(), 0);
@@ -1378,7 +1399,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
     }
 
     #[test]
-    fn control_apply_reports_failure_without_commit_and_acknowledges_success() {
+    fn control_apply_rejects_invalid_config_and_defers_target_change_reply() {
         let dir = std::env::temp_dir().join(format!("proxy-apply-{}", std::process::id()));
         let initial = crate::control::ControlState {
             uhid_ready: true,
@@ -1424,25 +1445,147 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         client
             .send_request(&ControlRequest::SwitchConfig(next.clone()))
             .unwrap();
-        proxy.handle_control_requests(&mut server).unwrap();
-        assert_eq!(
-            client.receive().unwrap(),
-            Some(crate::control::ServerPacket::OkSwitchConfig)
-        );
+        let pending = proxy.handle_control_requests(&mut server).unwrap().unwrap();
         assert_eq!(
             client.receive().unwrap(),
             Some(crate::control::ServerPacket::State(
                 crate::control::ControlState {
-                    uhid_ready: true,
-                    needs_config: false,
-                    bt_haptics: None,
+                    uhid_ready: false,
+                    ..initial
                 }
             ))
         );
-        assert_eq!(proxy.active_config.as_ref(), Some(&next));
-        assert!(proxy.recreate_uhid);
+        assert_eq!(client.receive().unwrap(), None);
+        assert_eq!(proxy.active_config.as_ref(), Some(&old));
+        assert_eq!(pending.request, ControlRequest::SwitchConfig(next));
         drop(client);
         drop(server);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn target_switch_acknowledges_start_or_reports_fatal_failure() {
+        use crate::control::{ControlClient, ControlState, ServerPacket};
+        use crate::session::{run_connected, SessionExit};
+        use nix::poll::{poll, PollFd, PollFlags};
+        let _guard = EVENT_TEST_LOCK.lock().unwrap();
+        let initial = ControlState {
+            uhid_ready: false,
+            needs_config: false,
+            bt_haptics: None,
+        };
+        let ready = ControlState {
+            uhid_ready: true,
+            ..initial
+        };
+        let dir = std::env::temp_dir().join(format!("target-switch-{}", std::process::id()));
+        let next_packet = |client: &ControlClient| {
+            let mut fds = [PollFd::new(client.as_fd(), PollFlags::POLLIN)];
+            assert_eq!(poll(&mut fds, 2000u16).unwrap(), 1);
+            client.receive().unwrap().unwrap()
+        };
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Outcome {
+            Started,
+            CreateFailed,
+            StartFailed,
+        }
+        for outcome in [
+            Outcome::Started,
+            Outcome::CreateFailed,
+            Outcome::StartFailed,
+        ] {
+            let mut control = ControlServer::bind(&dir, initial).unwrap();
+            let client = ControlClient::connect(&dir.join("control.sock")).unwrap();
+            assert!(control.drain_requests().unwrap().is_empty());
+            assert_eq!(next_packet(&client), ServerPacket::Hello(initial));
+            let (physical, physical_peer) = packet_pair();
+            let (devices, created) = std::sync::mpsc::channel::<(String, OwnedFd)>();
+            let worker = std::thread::spawn(move || {
+                let device = |expected: &str| {
+                    let (output, fd) = created.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert_eq!(output, expected);
+                    fd
+                };
+                let start = (UhidEventType::Start as u32).to_le_bytes();
+                let stop = (UhidEventType::Stop as u32).to_le_bytes();
+                let old_device = device("dualsense");
+                send_test_packet(&old_device, &start);
+                assert_eq!(next_packet(&client), ServerPacket::State(ready));
+                let new = ActiveConfig::from_content(
+                    "new.toml".into(),
+                    "version = 2\noutput_device = \"dualshock4\"\n".into(),
+                )
+                .unwrap();
+                client
+                    .send_request(&ControlRequest::SwitchConfig(new))
+                    .unwrap();
+                assert_eq!(next_packet(&client), ServerPacket::State(initial));
+                let target = if outcome == Outcome::CreateFailed {
+                    None
+                } else {
+                    let target = device("dualshock4");
+                    assert_eq!(client.receive().unwrap(), None);
+                    send_test_packet(
+                        &target,
+                        if outcome == Outcome::Started {
+                            &start
+                        } else {
+                            &stop
+                        },
+                    );
+                    Some(target)
+                };
+                if outcome == Outcome::Started {
+                    assert_eq!(next_packet(&client), ServerPacket::State(ready));
+                    assert_eq!(next_packet(&client), ServerPacket::OkSwitchConfig);
+                } else {
+                    assert_eq!(
+                        next_packet(&client),
+                        ServerPacket::Error {
+                            code: "rebuild-failed".into(),
+                            message: "requested target failed to start".into()
+                        }
+                    );
+                }
+                assert_eq!(client.receive().unwrap(), None);
+                drop(physical_peer);
+                target
+            });
+            let old = ActiveConfig::from_content(
+                "old.toml".into(),
+                "version = 2\noutput_device = \"dualsense\"\n".into(),
+            )
+            .unwrap();
+            let mut attempts = Vec::new();
+            let reason = run_connected(
+                HidrawDevice::from_test_fd(physical),
+                Some(old),
+                &ShutdownSignal::new().unwrap(),
+                &mut control,
+                |_, active| {
+                    let (mut init, receiver) = test_proxy_init(MappingConfig::default());
+                    let output = active.as_ref().unwrap().parse().unwrap().output_device;
+                    attempts.push(output.clone());
+                    assert!(attempts.len() <= 2, "unexpected target creation attempt");
+                    if output == "dualshock4" && outcome == Outcome::CreateFailed {
+                        return Err(());
+                    }
+                    init.codec.target = TargetCodec::from_output_device(&output);
+                    init.output_device_config = output.clone();
+                    init.active_config = active;
+                    devices.send((output, receiver)).unwrap();
+                    Ok(init)
+                },
+            );
+            assert_eq!(attempts, ["dualsense", "dualshock4"]);
+            assert!(if outcome != Outcome::Started {
+                matches!(reason, SessionExit::Fatal)
+            } else {
+                matches!(reason, SessionExit::DeviceGone { .. })
+            });
+            drop(worker.join().unwrap());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1502,7 +1645,6 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
                 assert!(mode[offset + 1..offset + 47].iter().all(|&b| b == 0));
                 proxy.apply_active_config(forced).unwrap();
                 assert!(receive_uhid_packet(&physical_peer).is_none());
-                assert!(!proxy.recreate_uhid);
 
                 let game = if target == TargetCodec::Ds4Usb {
                     let mut report = vec![0; 32];
@@ -1612,10 +1754,10 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
             assert_eq!(receive_uhid_packet(&peer).unwrap()[..2], [2, 1]);
             uhid_peer // Keep UHID open while the physical peer disconnects.
         });
-        assert_eq!(
-            proxy.run(&ShutdownSignal::new().unwrap(), &mut server),
+        assert!(matches!(
+            proxy.run(&ShutdownSignal::new().unwrap(), &mut server, &mut None),
             ExitReason::DeviceGone
-        );
+        ));
         worker.join().unwrap();
         assert!(proxy.force_audio_haptics);
         assert!(!server.state().needs_config);
@@ -1734,20 +1876,20 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
                 done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
             });
             let shutdown = ShutdownSignal::new().unwrap();
-            let reason = proxy.run(&shutdown, &mut server);
+            let reason = proxy.run(&shutdown, &mut server, &mut None);
             let _ = done_tx.send(());
             worker.join().unwrap();
-            assert_eq!(reason, ExitReason::ConfigChanged);
+            assert!(matches!(reason, ExitReason::ConfigChanged(_)));
             assert!(!pcm_path.exists(), "old PCM endpoint survived session exit");
 
             // The worker unplugged the physical peer between the two epoll loops.
-            let (physical, _) = proxy.into_rebuild_parts();
+            let physical = proxy.into_hidraw();
             let (mut next_proxy, _virtual_peer) = test_proxy(MappingConfig::default());
             next_proxy.hidraw = physical;
-            assert_eq!(
-                next_proxy.run(&shutdown, &mut server),
+            assert!(matches!(
+                next_proxy.run(&shutdown, &mut server, &mut None),
                 ExitReason::DeviceGone
-            );
+            ));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2223,8 +2365,8 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
         client
             .send_request(&ControlRequest::SwitchConfig(config))
             .unwrap();
-        let reason = proxy.run(&ShutdownSignal::new().unwrap(), &mut server);
-        assert_eq!(reason, ExitReason::ConfigChanged);
+        let reason = proxy.run(&ShutdownSignal::new().unwrap(), &mut server, &mut None);
+        assert!(matches!(reason, ExitReason::ConfigChanged(_)));
         assert_eq!(&receive_uhid_packet(&peer).unwrap()[3..50], &off[1..]);
         assert!(receive_uhid_packet(&peer).is_none());
         std::fs::remove_dir_all(dir).unwrap();

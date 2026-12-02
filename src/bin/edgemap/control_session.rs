@@ -6,6 +6,8 @@ use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
 const CONTROL_SOCKET_PATH: &str = "/run/dseuhid/control.sock";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+// A target rebuild can include physical feature reads and asynchronous UHID startup.
+const REBUILD_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn drain_control_state(
     client: &control::ControlClient,
@@ -39,7 +41,7 @@ pub(crate) fn send_daemon_control_request(
     client
         .send_request(request)
         .map_err(|e| DaemonRequestError::Failed(e.to_string()))?;
-    let deadline = Instant::now() + CONTROL_TIMEOUT;
+    let mut deadline = Instant::now() + CONTROL_TIMEOUT;
     loop {
         if let Some(packet) = client
             .receive()
@@ -47,6 +49,9 @@ pub(crate) fn send_daemon_control_request(
         {
             match packet {
                 control::ServerPacket::State(new_state) => {
+                    if !new_state.uhid_ready {
+                        deadline = Instant::now() + REBUILD_TIMEOUT;
+                    }
                     *state = new_state;
                     observe(new_state);
                 }
@@ -93,8 +98,9 @@ pub(crate) fn send_daemon_control_request(
                     let _ = shutdown.consume();
                     return Err(DaemonRequestError::Shutdown);
                 }
-                if socket_events
-                    .intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+                if !socket_events.contains(PollFlags::POLLIN)
+                    && socket_events
+                        .intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
                 {
                     return Err(DaemonRequestError::Failed(
                         "dseuhid control socket disconnected".to_string(),
@@ -132,7 +138,9 @@ fn wait_for_control_packet(
             Ok(0) => return Err("timed out waiting for dseuhid control response".to_string()),
             Ok(_) => {
                 let events = fds[0].revents().unwrap_or(PollFlags::empty());
-                if events.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+                if !events.contains(PollFlags::POLLIN)
+                    && events
+                        .intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
                 {
                     return Err("dseuhid control socket disconnected".to_string());
                 }
@@ -159,10 +167,15 @@ pub(crate) fn send_control_request(
 ) -> Result<control::ControlState, String> {
     let (client, mut state) = connect_control()?;
     client.send_request(request).map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + CONTROL_TIMEOUT;
+    let mut deadline = Instant::now() + CONTROL_TIMEOUT;
     loop {
         match wait_for_control_packet(&client, deadline)? {
-            control::ServerPacket::State(new_state) => state = new_state,
+            control::ServerPacket::State(new_state) => {
+                if !new_state.uhid_ready {
+                    deadline = Instant::now() + REBUILD_TIMEOUT;
+                }
+                state = new_state;
+            }
             control::ServerPacket::OkSwitchConfig
                 if matches!(request, control::ControlRequest::SwitchConfig(_)) =>
             {
@@ -179,6 +192,7 @@ pub(crate) fn send_control_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use control::{ControlClient, ControlRequest, ControlServer, ControlState, ServerPacket};
@@ -239,7 +253,7 @@ mod tests {
         let requests = server.drain_requests().unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].request, request());
-        let fd = requests[0].client;
+        let fd = requests[0].client.as_raw_fd();
         for packet in packets {
             assert_eq!(
                 send(fd, packet, MsgFlags::MSG_NOSIGNAL).unwrap(),
@@ -328,6 +342,40 @@ mod tests {
     }
 
     #[test]
+    fn rebuilding_target_can_outlast_the_normal_control_timeout() {
+        with_connection(|server, client| {
+            let shutdown = ShutdownSignal::new().unwrap();
+            let mut state = READY;
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let fd = reply_to_request(
+                        server,
+                        &[b"state uhid_ready=0 needs_config=0 bt_haptics=none"],
+                        false,
+                    );
+                    std::thread::sleep(CONTROL_TIMEOUT + Duration::from_millis(100));
+                    send(
+                        fd,
+                        b"state uhid_ready=1 needs_config=0 bt_haptics=none",
+                        MsgFlags::MSG_NOSIGNAL,
+                    )
+                    .unwrap();
+                    send(fd, b"ok switch-config", MsgFlags::MSG_NOSIGNAL).unwrap();
+                });
+                assert!(send_daemon_control_request(
+                    client,
+                    &request(),
+                    &shutdown,
+                    &mut state,
+                    |_| {}
+                )
+                .is_ok());
+                assert_eq!(state, READY);
+            });
+        });
+    }
+
+    #[test]
     fn daemon_request_reports_error_unexpected_packet_and_disconnect() {
         for (packets, disconnect, expected) in [
             (
@@ -339,6 +387,11 @@ mod tests {
                 vec![b"hello version=3 uhid_ready=1 needs_config=0 bt_haptics=none".as_slice()],
                 false,
                 "unexpected control response",
+            ),
+            (
+                vec![b"error rebuild-failed requested target failed to start".as_slice()],
+                true,
+                "rebuild-failed: requested target failed to start",
             ),
             (vec![], true, "control socket"),
         ] {
@@ -388,7 +441,7 @@ mod tests {
             assert_eq!(drain_control_state(client, |_| {}).unwrap(), None);
             client.send_request(&request()).unwrap();
             let pending = server.drain_requests().unwrap().pop().unwrap();
-            server.reply_ok(pending.client, &pending.request);
+            server.reply_ok(pending.client.as_raw_fd(), &pending.request);
             assert!(drain_control_state(client, |_| {})
                 .unwrap_err()
                 .contains("unexpected control packet"));

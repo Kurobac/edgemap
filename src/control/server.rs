@@ -3,6 +3,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nix::sys::epoll::{Epoll, EpollCreateFlags, EpollEvent, EpollFlags};
 use nix::sys::socket::{
@@ -20,14 +21,15 @@ const MAX_ACCEPTS_PER_WAKE: usize = 16;
 
 #[derive(Debug)]
 pub struct PendingRequest {
-    pub client: RawFd,
+    // Keep a delayed reply bound to this connection even if the client disconnects.
+    pub client: Arc<OwnedFd>,
     pub request: ControlRequest,
 }
 
 pub struct ControlServer {
     listener: OwnedFd,
     epoll: Epoll,
-    clients: HashMap<RawFd, OwnedFd>,
+    clients: HashMap<RawFd, Arc<OwnedFd>>,
     state: ControlState,
     socket_path: PathBuf,
 }
@@ -140,7 +142,7 @@ impl ControlServer {
                     }
                     match parse_request(&packet) {
                         Ok(request) => requests.push(PendingRequest {
-                            client: fd,
+                            client: Arc::clone(&self.clients[&fd]),
                             request,
                         }),
                         Err(message) => self.reply_error(fd, "protocol", &message),
@@ -209,7 +211,7 @@ impl ControlServer {
                 log::warn!("control client rejected after epoll registration failure: fd={fd}, error={error}");
                 continue;
             }
-            self.clients.insert(fd, client);
+            self.clients.insert(fd, Arc::new(client));
         }
         Ok(())
     }

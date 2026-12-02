@@ -1,4 +1,5 @@
 use dseuhid::{config, control, shutdown};
+use std::os::fd::AsRawFd;
 
 use log::{error, info, warn};
 use std::time::{Duration, Instant};
@@ -22,7 +23,11 @@ pub(crate) enum DaemonExit {
 
 pub(crate) fn reject_inactive_control(control: &mut control::ControlServer) -> std::io::Result<()> {
     for pending in control.drain_requests()? {
-        control.reply_error(pending.client, "not-ready", "UHID proxy is not ready");
+        control.reply_error(
+            pending.client.as_raw_fd(),
+            "not-ready",
+            "UHID proxy is not ready",
+        );
     }
     Ok(())
 }

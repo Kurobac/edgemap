@@ -29,6 +29,7 @@ pub const MAX_PACKET_SIZE: usize = 72 * 1024;
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -313,7 +314,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         let pending = requests.pop().unwrap();
         assert_eq!(pending.request, first_request);
-        server.reply_ok(pending.client, &pending.request);
+        server.reply_ok(pending.client.as_raw_fd(), &pending.request);
         assert_eq!(
             client.receive().unwrap(),
             Some(ServerPacket::OkSwitchConfig)
@@ -321,7 +322,11 @@ mod tests {
 
         client.send_request(&first_request).unwrap();
         let pending = server.drain_requests().unwrap().pop().unwrap();
-        server.reply_error(pending.client, "not-ready", "UHID proxy is not ready");
+        server.reply_error(
+            pending.client.as_raw_fd(),
+            "not-ready",
+            "UHID proxy is not ready",
+        );
         assert_eq!(
             client.receive().unwrap(),
             Some(ServerPacket::Error {
@@ -356,7 +361,7 @@ mod tests {
         let mut requests = server.drain_requests().unwrap();
         assert_eq!(requests.len(), 1);
         requests.extend(server.drain_requests().unwrap());
-        requests.sort_by_key(|pending| pending.client);
+        requests.sort_by_key(|pending| pending.client.as_raw_fd());
         assert_eq!(requests.len(), 2);
         assert!(requests
             .iter()
@@ -396,12 +401,14 @@ mod tests {
             .unwrap();
         let pending = server.drain_requests().unwrap().pop().unwrap();
         drop(client);
-        server.reply_ok(pending.client, &pending.request);
+        assert!(server.drain_requests().unwrap().is_empty());
 
         let next = ControlClient::connect(&dir.socket_path()).unwrap();
         assert!(server.drain_requests().unwrap().is_empty());
         assert_eq!(next.receive().unwrap(), Some(ServerPacket::Hello(initial)));
 
+        server.reply_ok(pending.client.as_raw_fd(), &pending.request);
+        assert_eq!(next.receive().unwrap(), None);
         drop(next);
         drop(server);
     }
@@ -445,7 +452,7 @@ mod tests {
             )))
             .unwrap();
         let pending = server.drain_requests().unwrap().pop().unwrap();
-        server.reply_ok(pending.client, &pending.request);
+        server.reply_ok(pending.client.as_raw_fd(), &pending.request);
         assert_eq!(
             clients[0].receive().unwrap(),
             Some(ServerPacket::OkSwitchConfig)

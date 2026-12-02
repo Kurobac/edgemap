@@ -1,3 +1,4 @@
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, RwLock};
 
 use dseuhid::{config, control, mapping, shutdown::ShutdownSignal};
@@ -47,38 +48,156 @@ pub(crate) fn run(
         warn!("failed to restrict input nodes: {e}");
     }
 
-    let mut active_config = active_config.clone();
+    run_connected(
+        hidraw,
+        active_config.clone(),
+        shutdown,
+        control,
+        |hidraw, active| prepare_proxy(dev_info, hidraw, active),
+    )
+}
+
+// CREATE2 queues asynchronous registration. Watch the source and shutdown signal
+// while waiting for START so a disappearing controller cannot complete a switch.
+fn wait_for_target_start(
+    uhid: &UhidDevice,
+    hidraw: &HidrawDevice,
+    shutdown: &ShutdownSignal,
+) -> std::io::Result<StartOutcome> {
+    use nix::poll::{poll, PollFd, PollFlags};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let mut proxy = match create_proxy(dev_info, hidraw, active_config, control) {
-            Ok(proxy) => proxy,
-            Err(()) => return SessionExit::Fatal,
-        };
-        match proxy.run(shutdown, control) {
-            proxy::ExitReason::ConfigChanged => {
-                (hidraw, active_config) = proxy.into_rebuild_parts();
-                control.set_state(control::ControlState {
-                    uhid_ready: false,
-                    needs_config: false,
-                    bt_haptics: None,
-                });
-                info!("output device changed; recreating virtual HID device");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "waiting for UHID_START",
+            ));
+        }
+        let mut fds = [
+            PollFd::new(uhid.as_fd(), PollFlags::POLLIN),
+            PollFd::new(hidraw.as_fd(), PollFlags::empty()),
+            PollFd::new(shutdown.as_fd(), PollFlags::POLLIN),
+        ];
+        match poll(&mut fds, remaining.as_millis().max(1) as u16) {
+            Err(nix::errno::Errno::EINTR) | Ok(0) => continue,
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        if !fds[1].revents().unwrap_or(PollFlags::empty()).is_empty() {
+            return Ok(StartOutcome::DeviceGone);
+        }
+        if fds[2]
+            .revents()
+            .unwrap_or(PollFlags::empty())
+            .contains(PollFlags::POLLIN)
+            && shutdown.consume()?
+        {
+            return Ok(StartOutcome::Shutdown);
+        }
+        if !fds[0]
+            .revents()
+            .unwrap_or(PollFlags::empty())
+            .contains(PollFlags::POLLIN)
+        {
+            return Err(std::io::Error::other("poll failed before UHID_START"));
+        }
+        match uhid.recv_event()? {
+            Some(crate::uhid::UhidEvent::Start) => return Ok(StartOutcome::Started),
+            Some(event) => {
+                return Err(std::io::Error::other(format!(
+                    "expected UHID_START, received {event:?}"
+                )))
             }
-            proxy::ExitReason::DeviceGone => {
-                proxy.forget_restore_on_physical_disconnect();
-                return SessionExit::DeviceGone { reset_config: true };
-            }
-            proxy::ExitReason::UserShutdown => return SessionExit::Shutdown,
-            proxy::ExitReason::FatalError => return SessionExit::Fatal,
+            None => continue,
         }
     }
 }
 
-fn create_proxy(
-    dev_info: &DeviceInfo,
-    hidraw: HidrawDevice,
-    active_config: Option<config::ActiveConfig>,
+enum StartOutcome {
+    Started,
+    DeviceGone,
+    Shutdown,
+}
+
+pub(crate) fn run_connected(
+    mut hidraw: HidrawDevice,
+    mut config: Option<config::ActiveConfig>,
+    shutdown: &ShutdownSignal,
     control: &mut control::ControlServer,
-) -> Result<Proxy, ()> {
+    mut prepare: impl FnMut(&HidrawDevice, Option<config::ActiveConfig>) -> Result<ProxyInit, ()>,
+) -> SessionExit {
+    let mut switch = None;
+    loop {
+        let prepared = prepare(&hidraw, config)
+            .map_err(|()| proxy::ExitReason::FatalError)
+            .and_then(
+                |init| match wait_for_target_start(&init.uhid, &hidraw, shutdown) {
+                    Ok(StartOutcome::Started) => Ok(init),
+                    Ok(StartOutcome::DeviceGone) => Err(proxy::ExitReason::DeviceGone),
+                    Ok(StartOutcome::Shutdown) => Err(proxy::ExitReason::UserShutdown),
+                    Err(e) => {
+                        error!("virtual HID device failed to start: {e}");
+                        Err(proxy::ExitReason::FatalError)
+                    }
+                },
+            );
+        let reason = match prepared {
+            Ok(init) => {
+                // During a switch, leave later requests queued behind its reply.
+                if switch.is_none() {
+                    if let Err(e) = reject_inactive_control(control) {
+                        error!("failed to handle control requests before startup: {e}");
+                        return SessionExit::Fatal;
+                    }
+                }
+                let mut proxy = Proxy::new(hidraw, init);
+                let reason = proxy.run(shutdown, control, &mut switch);
+                hidraw = proxy.into_hidraw();
+                reason
+            }
+            Err(reason) => reason,
+        };
+        match reason {
+            proxy::ExitReason::ConfigChanged(pending) => {
+                let control::ControlRequest::SwitchConfig(active) = &pending.request;
+                config = Some(active.clone());
+                switch = Some(pending);
+            }
+            proxy::ExitReason::FatalError => {
+                if let Some(pending) = switch {
+                    control.reply_error(
+                        pending.client.as_raw_fd(),
+                        "rebuild-failed",
+                        "requested target failed to start",
+                    );
+                }
+                return SessionExit::Fatal;
+            }
+            proxy::ExitReason::DeviceGone | proxy::ExitReason::UserShutdown => {
+                if let Some(pending) = switch {
+                    control.reply_error(
+                        pending.client.as_raw_fd(),
+                        "not-ready",
+                        "controller session ended",
+                    );
+                }
+                if matches!(reason, proxy::ExitReason::DeviceGone) {
+                    hidraw.clear_restored_paths();
+                    return SessionExit::DeviceGone { reset_config: true };
+                }
+                return SessionExit::Shutdown;
+            }
+        }
+    }
+}
+
+fn prepare_proxy(
+    dev_info: &DeviceInfo,
+    hidraw: &HidrawDevice,
+    active_config: Option<config::ActiveConfig>,
+) -> Result<ProxyInit, ()> {
     let loaded_config = match active_config.as_ref() {
         Some(active) => {
             info!("loading config: source={}", active.source());
@@ -198,12 +317,7 @@ fn create_proxy(
         }
     };
 
-    if let Err(e) = reject_inactive_control(control) {
-        error!("failed to reject control request while proxy is inactive: {e}");
-        return Err(());
-    }
-    Ok(Proxy::new(ProxyInit {
-        hidraw,
+    Ok(ProxyInit {
         uhid,
         keyboard,
         mapping,
@@ -215,12 +329,31 @@ fn create_proxy(
         force_audio_haptics: loaded_config
             .as_ref()
             .is_some_and(|cfg| cfg.force_audio_haptics),
-    }))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_disconnect_takes_precedence_over_target_start() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let (source, peer) = UnixStream::pair().unwrap();
+        let (target, mut kernel) = UnixStream::pair().unwrap();
+        kernel
+            .write_all(&(crate::uhid::UhidEventType::Start as u32).to_le_bytes())
+            .unwrap();
+        drop(peer);
+        let result = wait_for_target_start(
+            &UhidDevice::from_test_fd(target.into()),
+            &HidrawDevice::from_test_fd(source.into()),
+            &ShutdownSignal::new().unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(result, StartOutcome::DeviceGone));
+    }
 
     #[test]
     fn controller_probe_preserves_ioctl_errno_for_session_classification() {

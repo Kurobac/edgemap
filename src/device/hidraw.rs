@@ -1,6 +1,6 @@
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -140,6 +140,10 @@ impl HidrawDevice {
             report_desc: Vec::new(),
             permissions: NodePermissions::new(None),
         }
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
     }
 
     pub fn as_raw_fd(&self) -> RawFd {

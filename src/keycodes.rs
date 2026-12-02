@@ -107,6 +107,21 @@ const KEY_STOPCD: u16 = 166;
 const KEY_PREVIOUSSONG: u16 = 165;
 const KEY_NEXTSONG: u16 = 163;
 
+/// Momentary chord modifiers, using Linux input keycodes.
+pub fn is_modifier_key(code: u16) -> bool {
+    matches!(
+        code,
+        KEY_LEFTCTRL
+            | KEY_RIGHTCTRL
+            | KEY_LEFTSHIFT
+            | KEY_RIGHTSHIFT
+            | KEY_LEFTALT
+            | KEY_RIGHTALT
+            | KEY_LEFTMETA
+            | KEY_RIGHTMETA
+    )
+}
+
 pub fn resolve_keycode(name: &str) -> Option<u16> {
     match name {
         "a" => Some(KEY_A),

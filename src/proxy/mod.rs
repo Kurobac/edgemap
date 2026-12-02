@@ -1317,7 +1317,7 @@ sequence = [{ key = "key:space", press_ms = 0, release_ms = 50 }]
     fn output_target_change_requests_recreation_and_retains_config_content() {
         for output in ["auto", "dualsense", "dualshock4"] {
             let (mut proxy, _) = test_proxy(MappingConfig::default());
-            proxy.keyboard.press(57);
+            proxy.keyboard.sync(&HashSet::from([57]));
             let config = ActiveConfig::from_content(
                 "/nonexistent/retained.toml".into(),
                 format!("version = 2\noutput_device = \"{output}\"\n[cross]\nremap = \"circle\"\n"),

@@ -3,12 +3,9 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 
-#[cfg(test)]
-use std::cell::RefCell;
-
 use log::{info, warn};
 
-use crate::keycodes::ALL_KEYCODES;
+use crate::keycodes::{is_modifier_key, ALL_KEYCODES};
 
 // uinput ioctls
 const UI_SET_EVBIT: u32 = 0x40045564;
@@ -26,7 +23,7 @@ struct InputEvent {
 
 impl Drop for KeyboardDevice {
     fn drop(&mut self) {
-        self.flush_held();
+        self.sync(&HashSet::new());
         if let Some(fd) = &self.fd {
             let ret = unsafe { libc::ioctl(fd.as_raw_fd(), UI_DEV_DESTROY) };
             if ret < 0 {
@@ -44,8 +41,9 @@ impl Drop for KeyboardDevice {
 pub struct KeyboardDevice {
     fd: Option<OwnedFd>,
     held_keys: HashSet<u16>,
+    syn_pending: bool,
     #[cfg(test)]
-    recorded_key_events: RefCell<Vec<(u16, bool)>>,
+    recorded_key_events: Vec<(u16, bool)>,
 }
 
 impl KeyboardDevice {
@@ -87,8 +85,9 @@ impl KeyboardDevice {
         Ok(Self {
             fd: Some(fd),
             held_keys: HashSet::new(),
+            syn_pending: false,
             #[cfg(test)]
-            recorded_key_events: RefCell::new(Vec::new()),
+            recorded_key_events: Vec::new(),
         })
     }
 
@@ -96,86 +95,62 @@ impl KeyboardDevice {
         Self {
             fd: None,
             held_keys: HashSet::new(),
+            syn_pending: false,
             #[cfg(test)]
-            recorded_key_events: RefCell::new(Vec::new()),
-        }
-    }
-
-    pub fn press(&mut self, code: u16) -> bool {
-        if self.held_keys.contains(&code) {
-            return true;
-        }
-        if self.send_event(code, 1).is_ok() {
-            self.held_keys.insert(code);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn release(&mut self, code: u16) -> bool {
-        if !self.held_keys.contains(&code) {
-            return true;
-        }
-        if self.send_event(code, 0).is_ok() {
-            self.held_keys.remove(&code);
-            true
-        } else {
-            false
+            recorded_key_events: Vec::new(),
         }
     }
 
     pub(crate) fn sync(&mut self, desired: &HashSet<u16>) {
-        let mut releases: Vec<u16> = self.held_keys.difference(desired).copied().collect();
-        releases.sort_unstable();
-        for code in releases {
-            let _ = self.release(code);
+        let mut releases: Vec<_> = self.held_keys.difference(desired).copied().collect();
+        releases.sort_unstable_by_key(|&code| (is_modifier_key(code), code));
+        let mut presses: Vec<_> = desired.difference(&self.held_keys).copied().collect();
+        presses.sort_unstable_by_key(|&code| (!is_modifier_key(code), code));
+
+        let changes = releases
+            .into_iter()
+            .map(|code| (code, false))
+            .chain(presses.into_iter().map(|code| (code, true)));
+        for (code, pressed) in changes {
+            if let Err(e) = self.send_event(0x01, code, i32::from(pressed)) {
+                log::error!("failed to write uinput key event: {e}");
+                break;
+            }
+            if pressed {
+                self.held_keys.insert(code);
+            } else {
+                self.held_keys.remove(&code);
+            }
+            self.syn_pending = true;
+            #[cfg(test)]
+            self.recorded_key_events.push((code, pressed));
         }
 
-        let mut presses: Vec<u16> = desired.difference(&self.held_keys).copied().collect();
-        presses.sort_unstable();
-        for code in presses {
-            let _ = self.press(code);
+        // A failed SYN still needs a retry even if all desired keys are now held.
+        if self.syn_pending {
+            match self.send_event(0x00, 0, 0) {
+                Ok(()) => self.syn_pending = false,
+                Err(e) => log::error!("failed to write uinput SYN event: {e}"),
+            }
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn recorded_key_events(&self) -> Vec<(u16, bool)> {
-        self.recorded_key_events.borrow().clone()
+    pub(crate) fn recorded_key_events(&self) -> &[(u16, bool)] {
+        &self.recorded_key_events
     }
 
-    pub fn flush_held(&mut self) {
-        let held: Vec<u16> = self.held_keys.iter().copied().collect();
-        for code in held {
-            let _ = self.release(code);
-        }
-    }
-
-    fn send_event(&self, code: u16, value: i32) -> io::Result<()> {
-        if let Some(ref fd) = self.fd {
-            let ev = InputEvent {
+    fn send_event(&self, ev_type: u16, code: u16, value: i32) -> io::Result<()> {
+        if let Some(fd) = &self.fd {
+            let event = InputEvent {
                 time_sec: 0,
                 time_usec: 0,
-                ev_type: 0x01,
+                ev_type,
                 code,
                 value,
             };
-            write_input_event(fd.as_raw_fd(), &ev)
-                .inspect_err(|e| log::error!("failed to write uinput key event: {e}"))?;
-            let syn = InputEvent {
-                time_sec: 0,
-                time_usec: 0,
-                ev_type: 0x00,
-                code: 0,
-                value: 0,
-            };
-            write_input_event(fd.as_raw_fd(), &syn)
-                .inspect_err(|e| log::error!("failed to write uinput SYN event: {e}"))?;
+            write_input_event(fd.as_raw_fd(), &event)?;
         }
-        #[cfg(test)]
-        self.recorded_key_events
-            .borrow_mut()
-            .push((code, value != 0));
         Ok(())
     }
 
@@ -270,41 +245,68 @@ fn set_bit(fd: libc::c_int, cmd: u32, bit: u16) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixDatagram;
 
     #[test]
-    fn press_tracks_key_only_after_successful_write() {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/null")
-            .unwrap();
-        let mut keyboard = KeyboardDevice {
-            fd: Some(OwnedFd::from(file)),
-            held_keys: HashSet::new(),
-            recorded_key_events: RefCell::new(Vec::new()),
-        };
+    fn chord_changes_reach_uinput_in_order_with_one_syn_per_frame() {
+        let (writer, reader) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut keyboard = KeyboardDevice::dummy();
+        keyboard.fd = Some(writer.into());
+        let key = |name| crate::keycodes::resolve_keycode(name).unwrap();
+        let (shift, a, ctrl, b) = (key("lshift"), key("a"), key("lctrl"), key("b"));
+        let shift_a = HashSet::from([shift, a]);
+        keyboard.sync(&shift_a);
+        keyboard.sync(&shift_a);
+        keyboard.sync(&HashSet::from([ctrl, b]));
+        drop(keyboard);
 
-        let key_a = crate::keycodes::resolve_keycode("a").unwrap();
-        assert!(keyboard.press(key_a));
-
-        assert!(keyboard.held_keys.contains(&key_a));
+        let expected = [
+            (1, shift, 1),
+            (1, a, 1),
+            (0, 0, 0),
+            (1, a, 0),
+            (1, shift, 0),
+            (1, ctrl, 1),
+            (1, b, 1),
+            (0, 0, 0),
+            (1, b, 0),
+            (1, ctrl, 0),
+            (0, 0, 0),
+        ];
+        let mut bytes = [0u8; std::mem::size_of::<InputEvent>()];
+        for expected_event in expected {
+            assert_eq!(reader.recv(&mut bytes).unwrap(), bytes.len());
+            // send_event wrote one complete repr(C) InputEvent to this socket.
+            let event = unsafe { bytes.as_ptr().cast::<InputEvent>().read_unaligned() };
+            assert_eq!((event.ev_type, event.code, event.value), expected_event);
+        }
+        assert_eq!(
+            reader.recv(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
-    fn failed_press_is_retried_and_failed_release_stays_held() {
-        let file = std::fs::File::open("/dev/null").unwrap();
-        let mut keyboard = KeyboardDevice {
-            fd: Some(OwnedFd::from(file)),
-            held_keys: HashSet::new(),
-            recorded_key_events: RefCell::new(Vec::new()),
-        };
+    fn pending_syn_is_retried_when_the_desired_keys_are_already_held() {
+        let mut keyboard = KeyboardDevice::dummy();
+        let desired = HashSet::from([crate::keycodes::resolve_keycode("a").unwrap()]);
+        keyboard.held_keys.clone_from(&desired);
+        keyboard.syn_pending = true;
+        keyboard.fd = Some(std::fs::File::open("/dev/null").unwrap().into());
+        keyboard.sync(&desired);
+        assert!(keyboard.syn_pending);
 
-        let key_a = crate::keycodes::resolve_keycode("a").unwrap();
-        assert!(!keyboard.press(key_a));
-        assert!(!keyboard.held_keys.contains(&key_a));
-
-        keyboard.held_keys.insert(key_a);
-        assert!(!keyboard.release(key_a));
-        assert!(keyboard.held_keys.contains(&key_a));
+        let (writer, reader) = UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        keyboard.fd = Some(writer.into());
+        keyboard.sync(&desired);
+        assert!(!keyboard.syn_pending);
+        assert!(keyboard.recorded_key_events().is_empty());
+        let mut bytes = [0xff; std::mem::size_of::<InputEvent>()];
+        assert_eq!(reader.recv(&mut bytes).unwrap(), bytes.len());
+        assert!(bytes.iter().all(|&byte| byte == 0)); // EV_SYN / SYN_REPORT
+        keyboard.fd = None;
     }
 
     #[test]
@@ -315,7 +317,8 @@ mod tests {
         let mut keyboard = KeyboardDevice {
             fd: Some(OwnedFd::from(read_only)),
             held_keys: HashSet::new(),
-            recorded_key_events: RefCell::new(Vec::new()),
+            syn_pending: false,
+            recorded_key_events: Vec::new(),
         };
 
         keyboard.sync(&desired);

@@ -75,7 +75,7 @@ Input order inside `handle_hidraw_input()`:
 3. **Combo injection** — active combo outputs contribute after remap so source clearing cannot erase them; combo macros activate only while observing a source frame
 4. **Macro contribution** — active steps advance and contribute their current targets
 5. **Intent reduction** — digital buttons and keyboard keys are set unions across remap/combo/macro owners; L2/R2 analog contributions use the maximum value. Stick writes remain ordered state mutations and are not ownership-reduced.
-6. **Keyboard synchronization** — diff the complete desired key set against the successfully held set, preserving shared ownership and retrying failed transitions on later transforms
+6. **Keyboard synchronization** — diff the complete desired key set against the successfully held set. Release ordinary keys before modifiers, then press modifiers before ordinary keys. Submit the changes with one `SYN_REPORT`. Shared keys stay down until their last owner releases them, and later transforms retry failed writes.
 
 **L3: Output**
 - `TargetCodec::encode_input()` writes the selected virtual target report → `UHID_INPUT2`
